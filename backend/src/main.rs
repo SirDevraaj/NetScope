@@ -288,6 +288,32 @@ async fn preview(
     })
 }
 
+fn has_effective_capability(capability: u8) -> bool {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    let Some(effective) = status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:").map(str::trim))
+    else {
+        return false;
+    };
+    let Ok(mask) = u64::from_str_radix(effective.trim(), 16) else {
+        return false;
+    };
+    mask & (1u64 << capability) != 0
+}
+
+fn nmap_has_file_capability(binary: &str, capability: &str) -> bool {
+    std::process::Command::new("getcap")
+        .arg(binary)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .is_some_and(|output| output.contains(capability))
+}
+
 fn timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -335,6 +361,17 @@ async fn execute_scan(
             }),
         )
     })?;
+    if request.config.os_detection
+        && !has_effective_capability(13)
+        && !nmap_has_file_capability(&binary, "cap_net_raw")
+    {
+        return Err((
+            axum::http::StatusCode::PRECONDITION_FAILED,
+            Json(ErrorBody {
+                error: "OS detection (-O) needs CAP_NET_RAW. Neither the NetScope process nor the Nmap executable has that capability, so the scan was not started. An administrator can configure a narrowly scoped Nmap file capability (for example, cap_net_raw+ep) after reviewing the security implications. NetScope itself does not invoke sudo or run as root.".into(),
+            }),
+        ));
+    }
     let id = format!(
         "nmap-{}-{}",
         timestamp(),

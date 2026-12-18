@@ -64,6 +64,7 @@ cd .. && .venv/bin/python -m unittest discover -s tests -v
 - Scanner invocation uses a fixed executable path resolved from PATH plus separate arguments. No shell is used.
 - Target and optional custom ports are validated server-side; blank ports omit `-p` and use Nmap defaults.
 - Execution requires explicit operator confirmation.
+- Nmap OS detection performs a `CAP_NET_RAW` preflight (effective backend capability or Nmap file capability) and refuses execution with an actionable error when unavailable; the backend never invokes `sudo` or runs as root.
 - Concurrent scan count and execution timeout are bounded.
 - Only scan targets you own or have explicit permission to test.
 - Raw output and parsed findings will remain separate as parsers are added.
