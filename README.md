@@ -8,6 +8,8 @@ NetScope is a local-first network visibility and diagnostics toolkit. This recon
 - Network interface inventory (addresses, link state, MAC and MTU).
 - Local routing table inspection.
 - Local ARP/neighbor cache inspection.
+- Wi-Fi telemetry: SSID, frequency, RSSI, noise floor, SNR, bitrate and station counters when the driver exposes them.
+- Shannon-Hartley theoretical capacity estimate when channel width and SNR are both available.
 - DNS resolution for a supplied hostname.
 - One explicit TCP connectivity check to a user-selected host and port.
 - Human-readable and JSON output.
@@ -40,6 +42,7 @@ netscope status
 netscope interfaces
 netscope routes
 netscope neighbors
+netscope wifi
 netscope resolve example.com
 netscope tcp-check 127.0.0.1 22
 netscope --json status

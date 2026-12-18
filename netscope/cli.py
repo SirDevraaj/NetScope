@@ -5,6 +5,7 @@ import argparse
 import json
 import sys
 from .core import get_interfaces, get_neighbors, get_routes, resolve_host, snapshot, tcp_check
+from .wifi import get_wifi_status
 
 
 def emit(payload: object, as_json: bool) -> None:
@@ -34,6 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("interfaces", help="List local network interfaces and addresses")
     sub.add_parser("routes", help="Show the local routing table")
     sub.add_parser("neighbors", help="Show the local ARP/neighbor cache")
+    sub.add_parser("wifi", help="Show current Wi-Fi signal, noise, SNR and link telemetry")
     dns = sub.add_parser("resolve", help="Resolve a hostname")
     dns.add_argument("host")
     check = sub.add_parser("tcp-check", help="Check one explicitly selected TCP endpoint")
@@ -55,6 +57,8 @@ def main(argv: list[str] | None = None) -> int:
             result = get_routes()
         elif args.command == "neighbors":
             result = get_neighbors()
+        elif args.command == "wifi":
+            result = get_wifi_status()
         elif args.command == "resolve":
             result = resolve_host(args.host)
         elif args.command == "tcp-check":

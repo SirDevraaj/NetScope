@@ -1,14 +1,12 @@
 """Read-only network inventory helpers with no privileged operations."""
 from __future__ import annotations
 
-import ipaddress
 import json
 import platform
-import re
 import shutil
 import socket
 import subprocess
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from typing import Any
 
 
@@ -157,9 +155,12 @@ def system_summary() -> dict[str, str]:
 
 
 def snapshot() -> dict[str, Any]:
+    from .wifi import get_wifi_status
+
     return {
         "system": system_summary(),
         "interfaces": get_interfaces(),
         "routes": get_routes(),
         "neighbors": get_neighbors(),
+        "wifi": get_wifi_status(),
     }
