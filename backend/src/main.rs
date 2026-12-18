@@ -13,10 +13,10 @@ use std::{
     path::PathBuf,
     process::Stdio,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     process::Command,
     sync::Mutex,
 };
@@ -26,13 +26,13 @@ use tower_http::{
 };
 
 const MAX_CONCURRENT_SCANS: usize = 2;
-const MAX_RUNTIME: Duration = Duration::from_secs(300);
 static SCAN_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 struct AppState {
     started_at: SystemTime,
     scans: Arc<Mutex<HashMap<String, ScanRecord>>>,
+    history_dir: PathBuf,
 }
 
 #[derive(Serialize)]
@@ -77,14 +77,14 @@ struct NmapConfig {
     timing: u8,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CommandPreview {
     executable: String,
     args: Vec<String>,
     display: String,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ScanRecord {
     id: String,
     target: String,
@@ -95,6 +95,27 @@ struct ScanRecord {
     finished_at: Option<u64>,
     exit_code: Option<i32>,
     error: Option<String>,
+    raw_xml: Option<String>,
+    hosts: Vec<HostFinding>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct HostFinding {
+    status: Option<String>,
+    addresses: Vec<String>,
+    hostname: Option<String>,
+    os_guess: Option<String>,
+    ports: Vec<PortFinding>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PortFinding {
+    port: u16,
+    protocol: String,
+    state: String,
+    service: Option<String>,
+    product: Option<String>,
+    version: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -265,6 +286,7 @@ fn build_nmap(config: &NmapConfig) -> Result<CommandPreview, String> {
     if config.os_detection {
         args.push("-O".into());
     }
+    args.extend(["-oX".into(), "-".into()]);
     args.push(target);
     let display = std::iter::once("nmap".to_string())
         .chain(args.iter().map(|arg| shell_quote(arg)))
@@ -312,6 +334,115 @@ fn nmap_has_file_capability(binary: &str, capability: &str) -> bool {
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
         .is_some_and(|output| output.contains(capability))
+}
+
+fn parse_nmap_xml(xml: &str) -> Result<Vec<HostFinding>, String> {
+    // Nmap emits a harmless DOCTYPE declaration. Strip only that declaration;
+    // keep DTD/entity processing disabled in the XML parser.
+    let safe_xml = xml
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("<!DOCTYPE"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let document = roxmltree::Document::parse(&safe_xml)
+        .map_err(|error| format!("Invalid Nmap XML: {error}"))?;
+    let mut hosts = Vec::new();
+    for host in document
+        .descendants()
+        .filter(|node| node.has_tag_name("host"))
+    {
+        let status = host
+            .children()
+            .find(|node| node.has_tag_name("status"))
+            .and_then(|node| node.attribute("state"))
+            .map(str::to_string);
+        let addresses = host
+            .children()
+            .filter(|node| node.has_tag_name("address"))
+            .filter_map(|node| node.attribute("addr").map(str::to_string))
+            .collect();
+        let hostname = host
+            .descendants()
+            .find(|node| node.has_tag_name("hostname"))
+            .and_then(|node| node.attribute("name"))
+            .map(str::to_string);
+        let os_guess = host
+            .descendants()
+            .find(|node| node.has_tag_name("osmatch"))
+            .and_then(|node| node.attribute("name"))
+            .map(str::to_string);
+        let mut ports = Vec::new();
+        for node in host.descendants().filter(|node| node.has_tag_name("port")) {
+            let Some(port) = node
+                .attribute("portid")
+                .and_then(|value| value.parse::<u16>().ok())
+            else {
+                continue;
+            };
+            let protocol = node.attribute("protocol").unwrap_or("unknown").to_string();
+            let state = node
+                .children()
+                .find(|child| child.has_tag_name("state"))
+                .and_then(|child| child.attribute("state"))
+                .unwrap_or("unknown")
+                .to_string();
+            let service = node.children().find(|child| child.has_tag_name("service"));
+            ports.push(PortFinding {
+                port,
+                protocol,
+                state,
+                service: service
+                    .and_then(|item| item.attribute("name"))
+                    .map(str::to_string),
+                product: service
+                    .and_then(|item| item.attribute("product"))
+                    .map(str::to_string),
+                version: service
+                    .and_then(|item| item.attribute("version"))
+                    .map(str::to_string),
+            });
+        }
+        hosts.push(HostFinding {
+            status,
+            addresses,
+            hostname,
+            os_guess,
+            ports,
+        });
+    }
+    Ok(hosts)
+}
+
+async fn persist_scan(history_dir: &PathBuf, record: &ScanRecord) -> Result<(), String> {
+    tokio::fs::create_dir_all(history_dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    let path = history_dir.join(format!("{}.json", record.id));
+    let data = serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?;
+    tokio::fs::write(path, data)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn load_history(history_dir: &PathBuf) -> HashMap<String, ScanRecord> {
+    let mut records = HashMap::new();
+    let Ok(entries) = std::fs::read_dir(history_dir) else {
+        return records;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            if let Ok(data) = std::fs::read(&path) {
+                if let Ok(record) = serde_json::from_slice::<ScanRecord>(&data) {
+                    records.insert(record.id.clone(), record);
+                }
+            }
+        }
+    }
+    records
 }
 
 fn timestamp() -> u64 {
@@ -407,11 +538,13 @@ async fn execute_scan(
                 target: request.config.target.clone(),
                 command: preview.clone(),
                 status: "running".into(),
-                output: Vec::new(),
+                output: vec!["Nmap process started; structured XML is captured separately.".into()],
                 started_at: timestamp(),
                 finished_at: None,
                 exit_code: None,
                 error: None,
+                raw_xml: None,
+                hosts: Vec::new(),
             },
         );
     }
@@ -419,7 +552,7 @@ async fn execute_scan(
     let state_clone = state.clone();
     let scan_id = id.clone();
     tokio::spawn(async move {
-        let result = tokio::time::timeout(MAX_RUNTIME, async {
+        let result = async {
             let mut command = Command::new(PathBuf::from(binary));
             command
                 .args(&preview.args)
@@ -428,20 +561,12 @@ async fn execute_scan(
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
             let mut child = command.spawn().map_err(|e| e.to_string())?;
-            let stdout = child.stdout.take().ok_or("Unable to capture stdout")?;
+            let stdout = child.stdout.take().ok_or("Unable to capture XML stdout")?;
             let stderr = child.stderr.take().ok_or("Unable to capture stderr")?;
-            let output_state = state_clone.clone();
-            let output_id = scan_id.clone();
             let stdout_task = tokio::spawn(async move {
-                let mut lines = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut scans = output_state.scans.lock().await;
-                    if let Some(record) = scans.get_mut(&output_id) {
-                        if record.output.len() < 5000 {
-                            record.output.push(line);
-                        }
-                    }
-                }
+                let mut bytes = Vec::new();
+                let mut reader = BufReader::new(stdout);
+                reader.read_to_end(&mut bytes).await.map(|_| bytes)
             });
             let error_state = state_clone.clone();
             let error_id = scan_id.clone();
@@ -457,33 +582,48 @@ async fn execute_scan(
                 }
             });
             let status = child.wait().await.map_err(|e| e.to_string())?;
-            let _ = stdout_task.await;
+            let xml_bytes = stdout_task
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
             let _ = stderr_task.await;
-            Ok::<_, String>(status.code())
-        })
+            let xml =
+                String::from_utf8(xml_bytes).map_err(|e| format!("Nmap XML was not UTF-8: {e}"))?;
+            Ok::<_, String>((status.code(), xml))
+        }
         .await;
 
-        let mut scans = state_clone.scans.lock().await;
-        if let Some(record) = scans.get_mut(&scan_id) {
-            record.finished_at = Some(timestamp());
-            match result {
-                Ok(Ok(code)) => {
-                    record.exit_code = code;
-                    record.status = if code == Some(0) {
-                        "completed"
-                    } else {
-                        "failed"
+        let mut completed_record = None;
+        {
+            let mut scans = state_clone.scans.lock().await;
+            if let Some(record) = scans.get_mut(&scan_id) {
+                record.finished_at = Some(timestamp());
+                match result {
+                    Ok((code, xml)) => {
+                        record.exit_code = code;
+                        record.status = if code == Some(0) {
+                            "completed"
+                        } else {
+                            "failed"
+                        }
+                        .into();
+                        match parse_nmap_xml(&xml) {
+                            Ok(hosts) => record.hosts = hosts,
+                            Err(error) => record.error = Some(error),
+                        }
+                        record.raw_xml = Some(xml);
                     }
-                    .into();
+                    Err(error) => {
+                        record.status = "failed".into();
+                        record.error = Some(error);
+                    }
                 }
-                Ok(Err(error)) => {
-                    record.status = "failed".into();
-                    record.error = Some(error);
-                }
-                Err(_) => {
-                    record.status = "timed_out".into();
-                    record.error = Some("Scan exceeded the 300-second execution limit.".into());
-                }
+                completed_record = Some(record.clone());
+            }
+        }
+        if let Some(record) = completed_record {
+            if let Err(error) = persist_scan(&state_clone.history_dir, &record).await {
+                tracing::error!(scan_id = %scan_id, %error, "failed to persist scan history");
             }
         }
     });
@@ -499,9 +639,14 @@ async fn main() {
             env::var("RUST_LOG").unwrap_or_else(|_| "netscope_backend=info,tower_http=info".into()),
         )
         .init();
+    let history_dir = PathBuf::from(
+        env::var("NETSCOPE_HISTORY_DIR").unwrap_or_else(|_| "../data/history".into()),
+    );
+    let restored_scans = load_history(&history_dir);
     let state = Arc::new(AppState {
         started_at: SystemTime::now(),
-        scans: Arc::new(Mutex::new(HashMap::new())),
+        scans: Arc::new(Mutex::new(restored_scans)),
+        history_dir,
     });
     let cors = CorsLayer::new()
         .allow_origin(Any)
@@ -584,6 +729,8 @@ mod tests {
                 "22,80",
                 "-sV",
                 "--version-light",
+                "-oX",
+                "-",
                 "127.0.0.1"
             ]
         );
@@ -602,6 +749,34 @@ mod tests {
         cfg.os_detection = true;
         let preview = build_nmap(&cfg).unwrap();
         assert!(preview.args.contains(&"-O".to_string()));
+    }
+
+    #[test]
+    fn parses_nmap_xml_hosts_ports_and_services() {
+        let xml = r#"<?xml version="1.0"?>
+<nmaprun>
+  <host><status state="up"/>
+    <address addr="192.0.2.10" addrtype="ipv4"/>
+    <hostnames><hostname name="lab.local" type="PTR"/></hostnames>
+    <ports><port protocol="tcp" portid="443"><state state="open" reason="syn-ack"/>
+      <service name="https" product="nginx" version="1.24"/></port></ports>
+    <os><osmatch name="Linux 6.x" accuracy="98"/></os>
+  </host>
+</nmaprun>"#;
+        let hosts = parse_nmap_xml(xml).unwrap();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].addresses, vec!["192.0.2.10"]);
+        assert_eq!(hosts[0].hostname.as_deref(), Some("lab.local"));
+        assert_eq!(hosts[0].os_guess.as_deref(), Some("Linux 6.x"));
+        assert_eq!(hosts[0].ports.len(), 1);
+        assert_eq!(hosts[0].ports[0].port, 443);
+        assert_eq!(hosts[0].ports[0].service.as_deref(), Some("https"));
+        assert_eq!(hosts[0].ports[0].product.as_deref(), Some("nginx"));
+    }
+
+    #[test]
+    fn rejects_malformed_nmap_xml() {
+        assert!(parse_nmap_xml("<nmaprun><host>").is_err());
     }
 
     #[test]

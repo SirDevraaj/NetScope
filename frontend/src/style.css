@@ -12,3 +12,15 @@
 .toggle-option>span{display:flex;flex:1;flex-direction:column;gap:5px;min-width:0}
 .toggle-option b{font:10px var(--mono);letter-spacing:.4px;color:#d8e7da}
 .toggle-option small{font:10px/1.55 'DM Sans',sans-serif;color:#829187}
+
+/* Structured Nmap results */
+.parsed-results{padding:16px;border-top:1px solid #26352a;background:#0a100c}
+.parsed-results>.config-title{margin-bottom:12px}
+.parsed-host{border:1px solid #26372b;border-radius:6px;margin:10px 0;overflow:hidden}
+.parsed-host-head{display:flex;justify-content:space-between;gap:12px;padding:10px 12px;background:#111a14;font:10px var(--mono);color:#c8d9cb}
+.parsed-host-head span{color:#8ba18e;text-align:right}
+.parsed-ports{display:grid}
+.parsed-port{display:grid;grid-template-columns:100px 75px 1fr;gap:12px;padding:8px 12px;border-top:1px solid #1c2920;font:9px var(--mono);color:#9aaa9d}
+.parsed-port b{color:#d2e4d5;font-weight:500}
+.port-open{color:#a5f36b}.port-closed{color:#c18d76}
+.parsed-empty{display:block;padding:10px 12px;color:#75847a;font-size:10px}

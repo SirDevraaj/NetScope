@@ -10,8 +10,10 @@ NetScope is a local-first visual command centre for authorised security testing.
 - Nmap configuration workspace with target, optional custom ports (Nmap defaults when blank), timing, scan profile and optional OS detection.
 - Rust-generated command preview using an executable path and argument vector.
 - Explicit confirmation required by the backend before execution.
-- Supervised Nmap process with output capture, a two-scan concurrency limit and a 300-second timeout.
-- Scan registry and live terminal view (frontend polls scan status/output).
+- Supervised Nmap process with natural completion (no fixed global scan deadline), output capture and a two-scan concurrency limit.
+- Nmap XML output capture and parsing into hosts, addresses, hostnames, OS guesses, ports, states and service metadata.
+- Persistent JSON scan history restored when the backend starts; raw XML is retained separately from terminal messages and parsed findings.
+- Scan registry and live terminal view (frontend polls scan status/output and renders parsed host/service results).
 - Target and optional port validation with Rust unit tests, including OS-detection argv coverage.
 - Existing Python Wi-Fi telemetry and its tests preserved as legacy/reference code.
 
@@ -65,7 +67,7 @@ cd .. && .venv/bin/python -m unittest discover -s tests -v
 - Target and optional custom ports are validated server-side; blank ports omit `-p` and use Nmap defaults.
 - Execution requires explicit operator confirmation.
 - Nmap OS detection performs a `CAP_NET_RAW` preflight (effective backend capability or Nmap file capability) and refuses execution with an actionable error when unavailable; the backend never invokes `sudo` or runs as root.
-- Concurrent scan count and execution timeout are bounded.
+- Concurrent scan count is bounded; scans are allowed to finish naturally and are not killed by a fixed application-level deadline.
 - Only scan targets you own or have explicit permission to test.
 - Raw output and parsed findings will remain separate as parsers are added.
 
