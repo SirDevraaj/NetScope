@@ -5,7 +5,7 @@ import "./web-discovery.css";
 import {
   Activity, ArrowUpRight, Bell, Boxes, Check, ChevronDown, CircleDot,
   Crosshair, Gauge, Globe2, Layers3, Network, Radar, RefreshCw, Search,
-  Shield, ShieldCheck, TerminalSquare, Wifi, Zap, Play, Copy, Route, SearchCode, Workflow,
+  Shield, ShieldCheck, TerminalSquare, Wifi, Zap, Play, Copy, Route, SearchCode, Workflow, MapPin, Database,
 } from "lucide-react";
 
 type Health = { status: string; service: string; version: string; uptime_seconds: number };
@@ -15,13 +15,14 @@ type NmapConfig = { target: string; ports?: string; profile: "quick" | "standard
 type RustScanConfig = { target: string; ports?: string; batch_size: number; timeout_ms: number; tries: number };
 type MtrConfig = { target: string; cycles: number; interval_seconds: number };
 type ReconResult = { input_url: string; hostname: string; records: { record_type: string; answers: string[] }[]; whois: string; warnings: string[] };
+type IpIntelResult = { target:string; hostname:string|null; addresses:{ip:string;rdap:unknown;network:Record<string,unknown>;reverse_dns:string[];geolocation:Record<string,unknown>;asns:string[];prefixes:string[];bgp_paths:string[][];warnings:string[]}[];related_domains:string[];certificates:Record<string,unknown>[];warnings:string[] };
 type Preview = { executable: string; args: string[]; display: string };
 type PortFinding = { port: number; protocol: string; state: string; service: string | null; product: string | null; version: string | null };
 type HostFinding = { status: string | null; addresses: string[]; hostname: string | null; os_guess: string | null; ports: PortFinding[] };
 type Scan = { id: string; tool: string; target: string; command: Preview; status: string; output: string[]; started_at: number; finished_at: number | null; exit_code: number | null; error: string | null; raw_xml: string | null; hosts: HostFinding[]; discovered_ports: number[] };
 
 const navItems = [
-  { label: "Overview", icon: Gauge }, { label: "Engagement", icon: Workflow }, { label: "Unified Recon", icon: SearchCode },
+  { label: "Overview", icon: Gauge }, { label: "Engagement", icon: Workflow }, { label: "Unified Recon", icon: SearchCode }, { label: "IP Intelligence", icon: MapPin },
   { label: "Reconnaissance", icon: Radar }, { label: "Network", icon: Network },
   { label: "MTR", icon: Route }, { label: "Web testing", icon: Globe2 },
   { label: "Vulnerabilities", icon: ShieldCheck }, { label: "Terminal", icon: TerminalSquare },
@@ -58,6 +59,10 @@ export default function App() {
   const [reconData, setReconData] = useState<ReconResult | null>(null);
   const [reconBusy, setReconBusy] = useState(false);
   const [reconError, setReconError] = useState("");
+  const [ipIntelTarget,setIpIntelTarget]=useState("example.com");
+  const [ipIntelData,setIpIntelData]=useState<IpIntelResult|null>(null);
+  const [ipIntelBusy,setIpIntelBusy]=useState(false);
+  const [ipIntelError,setIpIntelError]=useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [scan, setScan] = useState<Scan | null>(null);
@@ -66,6 +71,7 @@ export default function App() {
   const [copied, setCopied] = useState(false);
   const [engagementUrl, setEngagementUrl] = useState("https://example.com");
   const [engagementConfirmed, setEngagementConfirmed] = useState(false);
+  const [selectedEngagementTools, setSelectedEngagementTools] = useState<string[]>(["ipintel", "whatweb", "rustscan", "nmap", "nuclei", "feroxbuster", "ffuf", "gobuster", "nikto", "mtr"]);
   const [engagementRunning, setEngagementRunning] = useState(false);
   const [engagementEvents, setEngagementEvents] = useState<{id:number;team:string;title:string;detail:string;status:"running"|"complete"|"error"}[]>([]);
   const [graphNodes, setGraphNodes] = useState<{id:string;kind:string;label:string}[]>([]);
@@ -209,7 +215,32 @@ export default function App() {
       setGraphEdges(ips.map(ip=>({from:"domain:"+recon.hostname,to:"ip:"+ip,label:"resolves to"})));
       updateEvent(lookupId,"DNS records: "+dnsAnswers.length+" · resolved addresses: "+ips.length+" · WHOIS characters: "+recon.whois.length,"complete");
 
-      try {
+      if(selectedEngagementTools.includes("ipintel")) {
+        const intelId=addEvent("IP INTELLIGENCE TEAM","Infrastructure attribution","Collecting RDAP, ASN/network, reverse DNS, approximate geolocation and certificate relationships.");
+        try {
+          const intel=await request("/api/ip-intel/lookup",{target:recon.hostname}) as IpIntelResult;
+          const intelNodes=intel.addresses.map(item=>({id:"ip:"+item.ip,kind:"IP ADDRESS",label:item.ip}));
+          const asnIds=[...new Set(intel.addresses.flatMap(item=>item.asns))];
+          const prefixIds=[...new Set(intel.addresses.flatMap(item=>item.prefixes))];
+          const pathIds=[...new Set(intel.addresses.flatMap(item=>item.bgp_paths.flatMap(path=>path)))];
+          const asnNodes=asnIds.map(asn=>({id:"asn:"+asn,kind:"ASN",label:"AS"+asn}));
+          const prefixNodes=prefixIds.map(prefix=>({id:"prefix:"+prefix,kind:"BGP PREFIX",label:prefix}));
+          const pathNodes=pathIds.map(asn=>({id:"asn:"+asn,kind:"ASN",label:"AS"+asn}));
+          const related=intel.related_domains.filter(name=>name!==recon.hostname).slice(0,40).map(name=>({id:"domain:"+name,kind:"RELATED DOMAIN",label:name}));
+          const allNodes=[...intelNodes,...asnNodes,...prefixNodes,...pathNodes,...related];
+          const allEdges=[...intel.addresses.flatMap(item=>[
+            {from:"domain:"+recon.hostname,to:"ip:"+item.ip,label:"resolves to"},
+            ...item.asns.map(asn=>({from:"ip:"+item.ip,to:"asn:"+asn,label:"origin ASN"})),
+            ...item.prefixes.slice(0,40).map(prefix=>({from:"asn:"+(item.asns[0]??"unknown"),to:"prefix:"+prefix,label:"announces prefix"})),
+            ...item.bgp_paths.flatMap(path=>path.slice(0,-1).map((asn,index)=>({from:"asn:"+asn,to:"asn:"+path[index+1],label:"observed BGP path"})))
+          ]),...related.map(node=>({from:"domain:"+recon.hostname,to:node.id,label:"certificate observed"}))];
+          setGraphNodes(current=>{const merged=new Map(current.map(node=>[node.id,node]));allNodes.forEach(node=>merged.set(node.id,node));return [...merged.values()]});
+          setGraphEdges(current=>{const merged=new Map(current.map(edge=>[edge.from+"|"+edge.to+"|"+edge.label,edge]));allEdges.forEach(edge=>merged.set(edge.from+"|"+edge.to+"|"+edge.label,edge));return [...merged.values()]});
+          updateEvent(intelId,"Enriched "+intel.addresses.length+" IPs · "+asnIds.length+" ASNs · "+prefixIds.length+" announced prefixes · "+intel.addresses.reduce((sum,item)=>sum+item.bgp_paths.length,0)+" BGP paths · "+intel.related_domains.length+" certificate hostnames.","complete");
+        } catch(e) { updateEvent(intelId,e instanceof Error?e.message:"IP intelligence lookup failed.","error"); }
+      }
+
+      if(selectedEngagementTools.includes("whatweb")) try {
         const webScan=await runAdapter("whatweb",{target:engagementUrl},"WEB TEAM","Web technology fingerprinting · WhatWeb");
         const webText=webScan.output.join(" ");
         const techs=[...new Set((webText.match(/(?:HTTPServer|Country|IP|Title|WordPress|nginx|Apache|PHP|jQuery|Bootstrap|Cloudflare|nginx)\[[^\]]+\]|(?:WordPress|nginx|Apache|PHP|jQuery|Bootstrap|Cloudflare)/gi)??[]))].slice(0,20);
@@ -222,13 +253,18 @@ export default function App() {
         addEvent("WEB TEAM","WhatWeb unavailable",e instanceof Error?e.message:"Fingerprinting module failed.","error");
       }
 
+      let discovered:number[]=[];
+      if(selectedEngagementTools.includes("rustscan")) {
       const rust=await runAdapter("rustscan",{target:recon.hostname,batch_size:512,timeout_ms:1200,tries:1},"NETWORK RECON TEAM","TCP port discovery · RustScan");
-      const discovered=rust.output.join(" ").match(/-> \[([^\]]*)\]/)?.[1]?.split(",").map(value=>Number(value.trim())).filter(value=>Number.isInteger(value)&&value>0&&value<=65535)??rust.discovered_ports??[];
+      discovered=rust.output.join(" ").match(/-> \[([^\]]*)\]/)?.[1]?.split(",").map(value=>Number(value.trim())).filter(value=>Number.isInteger(value)&&value>0&&value<=65535)??rust.discovered_ports??[];
       if(discovered.length) {
         setGraphNodes(current=>[...current,...discovered.map(port=>({id:"port:"+port,kind:"TCP PORT",label:String(port)}))]);
         setGraphEdges(current=>[...current,...discovered.map(port=>({from:"domain:"+recon.hostname,to:"port:"+port,label:"exposes"}))]);
       }
 
+      }
+
+      if(selectedEngagementTools.includes("nmap")) {
       const nmapConfig={target:recon.hostname,...(discovered.length?{ports:discovered.join(",")}:{ }),profile:"standard",os_detection:false,timing:3};
       const nmap=await runAdapter("nmap",nmapConfig,"SERVICE RECON TEAM","Service identification · Nmap");
       const services=nmap.hosts.flatMap(host=>host.ports.filter(port=>port.state==="open").map(port=>({port:port.port,service:port.service??"unknown",product:port.product??"",version:port.version??""})));
@@ -238,7 +274,9 @@ export default function App() {
         setGraphEdges(current=>[...current,...services.map(item=>({from:"port:"+item.port,to:"service:"+item.port,label:"identified as"}))]);
       }
 
-      try {
+      }
+
+      if(selectedEngagementTools.includes("nuclei")) try {
         const nuclei=await runAdapter("nuclei",{target:engagementUrl},"VULNERABILITY TEAM","HTTP misconfiguration and exposure checks · Nuclei");
         const findings=nuclei.output.filter(line=>line.includes("[")&&line.includes("]"));
         if(findings.length) {
@@ -250,7 +288,25 @@ export default function App() {
         addEvent("VULNERABILITY TEAM","Nuclei unavailable or failed",e instanceof Error?e.message:"Nuclei checks failed.","error");
       }
 
-      await runAdapter("mtr",{target:recon.hostname,cycles:3,interval_seconds:1},"NETWORK DIAGNOSTICS","Route and latency · MTR");
+      const webDiscovery=[
+        ["feroxbuster","WEB CONTENT TEAM","Recursive content discovery · Feroxbuster"],
+        ["ffuf","WEB FUZZING TEAM","Web path discovery · FFUF"],
+        ["gobuster","WEB ENUMERATION TEAM","Directory discovery · Gobuster"],
+        ["nikto","WEB ASSESSMENT TEAM","Web server checks · Nikto"],
+      ] as const;
+      for(const [tool,team,title] of webDiscovery) {
+        if(!selectedEngagementTools.includes(tool)) continue;
+        try {
+          const result=await runAdapter(tool,{target:engagementUrl},team,title);
+          const observations=result.output.filter(line=>line.trim()).slice(-30);
+          if(observations.length) {
+            const nodes=observations.map((line,index)=>({id:"web:"+tool+":"+index,kind:"WEB OBSERVATION",label:tool+" · "+line.slice(0,150)}));
+            setGraphNodes(current=>[...current,...nodes]);
+            setGraphEdges(current=>[...current,...nodes.map(node=>({from:"domain:"+recon.hostname,to:node.id,label:"observed by "+tool}))]);
+          }
+        } catch(e) { addEvent(team,title,e instanceof Error?e.message:tool+" failed.","error"); }
+      }
+      if(selectedEngagementTools.includes("mtr")) await runAdapter("mtr",{target:recon.hostname,cycles:3,interval_seconds:1},"NETWORK DIAGNOSTICS","Route and latency · MTR");
       addEvent("ANALYSIS TEAM","Correlation complete","Merged DNS, web fingerprint, port and service evidence into the engagement graph.","complete");
     } catch(e) {
       addEvent("ORCHESTRATOR","Investigation paused",e instanceof Error?e.message:"Unexpected engagement error.","error");
@@ -258,6 +314,17 @@ export default function App() {
       setEngagementRunning(false);
       setEngagementConfirmed(false);
     }
+  }
+
+  async function runIpIntel() {
+    setIpIntelBusy(true); setIpIntelError(""); setIpIntelData(null);
+    try {
+      const response=await fetch("/api/ip-intel/lookup",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({target:ipIntelTarget})});
+      const data=await response.json();
+      if(!response.ok) throw new Error(data.error??"IP intelligence lookup failed");
+      setIpIntelData(data as IpIntelResult);
+    } catch(e) { setIpIntelError(e instanceof Error?e.message:"IP intelligence lookup failed"); }
+    finally { setIpIntelBusy(false); }
   }
 
   async function runUnifiedRecon() {
@@ -369,7 +436,7 @@ export default function App() {
               <div className="config-title"><Globe2 size={16}/> PRIMARY TARGET</div>
               <div className="recon-input-row"><input className="field" value={engagementUrl} onChange={e=>setEngagementUrl(e.target.value)} placeholder="https://target.example"/><button className="primary-button" disabled={engagementRunning||!engagementConfirmed} onClick={()=>void runEngagement()}><Play size={15}/>{engagementRunning?"INVESTIGATION RUNNING":"START INVESTIGATION"}</button></div>
               <div className="engagement-consent"><label className="confirm-check"><input type="checkbox" checked={engagementConfirmed} disabled={engagementRunning} onChange={e=>setEngagementConfirmed(e.target.checked)}/><span>I own this target or have explicit authorisation for the active tests in this engagement.</span></label></div>
-              <div className="engagement-stages"><span>01 · DNS + WHOIS</span><span>02 · WHATWEB</span><span>03 · RUSTSCAN</span><span>04 · NMAP</span><span>05 · NUCLEI</span><span>06 · MTR</span></div>
+              <div className="engagement-stages"><span>01 · DNS + WHOIS</span>{selectedEngagementTools.map((tool,index)=><span key={tool}>{String(index+2).padStart(2,"0")} · {tool.toUpperCase()}</span>)}</div>
               <small className="recon-note">Passive lookup runs first. Active stages execute sequentially under this engagement-level authorisation. Each tool uses a fixed, bounded profile; no arbitrary shell commands or automatic exploit actions.</small>
             </div>
             <div className="engagement-layout">
@@ -378,10 +445,33 @@ export default function App() {
                 {engagementEvents.length===0?<div className="empty-preview"><Workflow size={30}/><b>Awaiting engagement</b><span>Submit one target to populate this feed as each team contributes findings.</span></div>:engagementEvents.map((event,index)=><div className="engagement-event" key={event.id}><div className={"event-marker "+event.status}>{event.status==="complete"?<Check size={13}/>:event.status==="error"?<CircleDot size={13}/>:<Activity size={13}/>}</div><div className="event-body"><div className="event-meta">{event.team} <span>STAGE {String(index+1).padStart(2,"0")}</span></div><b>{event.title}</b><pre>{event.detail}</pre></div><span className={"event-status "+event.status}>{event.status}</span></div>)}
               </div>
               <div className="engagement-graph">
-                <div className="config-title"><Network size={16}/> CROSS-TOOL FINDINGS MAP <span className="preview-mode">{graphNodes.length} ENTITIES</span></div>
+                <div className="tool-selector-head"><div className="config-title"><Boxes size={16}/> AUTOMATED TOOL SELECTION <span className="preview-mode">{selectedEngagementTools.length} ENABLED</span></div><div className="tool-selector-actions"><button onClick={()=>setSelectedEngagementTools(["ipintel","whatweb","rustscan","nmap","nuclei","feroxbuster","ffuf","gobuster","nikto","mtr"])} disabled={engagementRunning}>SELECT ALL</button><button onClick={()=>setSelectedEngagementTools([])} disabled={engagementRunning}>CLEAR ALL</button></div></div>
+                <div className="engagement-tool-grid">{[
+                  ["ipintel","IP Intelligence","RDAP · ASN · PTR · CT correlation"],["whatweb","WhatWeb","Technology fingerprinting"],["rustscan","RustScan","TCP port discovery"],["nmap","Nmap","Service identification"],["nuclei","Nuclei","Bounded HTTP checks"],["feroxbuster","Feroxbuster","Recursive content discovery"],["ffuf","FFUF","Web path discovery"],["gobuster","Gobuster","Directory enumeration"],["nikto","Nikto","Web server assessment"],["mtr","MTR","Route and latency diagnostics"],
+                ].map(([id,name,description])=><label className="engagement-tool-option" key={id}><input type="checkbox" checked={selectedEngagementTools.includes(id)} disabled={engagementRunning} onChange={event=>setSelectedEngagementTools(current=>event.target.checked?[...current,id]:current.filter(tool=>tool!==id))}/><span><b>{name}</b><small>{description}</small></span><i>{selectedEngagementTools.includes(id)?"AUTO":"OFF"}</i></label>)}</div>
+                <div className="tool-selector-note">DNS + WHOIS runs as the baseline lookup. Selected tools run automatically in sequence with their bounded profiles after you confirm scope.</div>
+                <div className="config-title graph-title"><Network size={16}/> CROSS-TOOL FINDINGS MAP <span className="preview-mode">{graphNodes.length} ENTITIES</span></div>
                 {graphNodes.length===0?<div className="empty-preview"><Network size={28}/><b>No evidence yet</b><span>Run an engagement to build a linked entity graph. Hover to reveal relationships; click to pin an entity open.</span></div>:<EngagementGraph nodes={graphNodes} edges={graphEdges}/>}
               </div>
             </div>
+          </section>}
+          {active === "IP Intelligence" && <section className="workbench ip-intel-page">
+            <div className="eyebrow"><span className="eyebrow-line"/> INFRASTRUCTURE ATTRIBUTION <span className="eyebrow-tag">PASSIVE INTELLIGENCE</span></div>
+            <h1 className="page-title">IP <em>intelligence</em></h1>
+            <p className="hero-copy">Resolve a hostname or inspect an IP. Correlate registration, ASN/network announcements, reverse DNS, approximate geolocation and public certificate records.</p>
+            <div className="ip-intel-intake"><div className="config-title"><Crosshair size={16}/> HOSTNAME OR IP ADDRESS</div><div className="recon-input-row"><input className="field" value={ipIntelTarget} onChange={e=>setIpIntelTarget(e.target.value)} onKeyDown={e=>{if(e.key==="Enter")void runIpIntel()}} placeholder="example.com or 1.1.1.1"/><button className="primary-button" disabled={ipIntelBusy||!ipIntelTarget.trim()} onClick={()=>void runIpIntel()}><SearchCode size={15}/>{ipIntelBusy?"COLLECTING INTELLIGENCE…":"RUN IP INTELLIGENCE"}</button></div><small className="recon-note">Public IP enrichment contacts RDAP, RIPEstat and IP-API. Certificate Transparency queries crt.sh for hostnames. Private/local addresses are not sent to public enrichment services. Geolocation is approximate infrastructure metadata, not a person's location.</small>{ipIntelError&&<div className="error-message">{ipIntelError}</div>}</div>
+            {ipIntelData&&<>
+              <div className="ip-intel-summary"><div><span className="section-kicker">INVESTIGATED TARGET</span><h2>{ipIntelData.hostname??ipIntelData.target}</h2><small>{ipIntelData.addresses.length} address records · {ipIntelData.related_domains.length} certificate names · {ipIntelData.certificates.length} certificate records</small></div><span className="neutral-chip">PASSIVE LOOKUP</span></div>
+              <div className="ip-intel-card"><div className="config-title"><Network size={16}/> ASN · PREFIX · BGP RELATIONSHIP MAP</div><div className="ip-intel-subgrid"><div><b>ORIGIN ASNs</b>{[...new Set(ipIntelData.addresses.flatMap(item=>item.asns))].map(asn=><code key={asn}>AS{asn}</code>)}</div><div><b>ANNOUNCED PREFIXES</b>{[...new Set(ipIntelData.addresses.flatMap(item=>item.prefixes))].slice(0,60).map(prefix=><code key={prefix}>{prefix}</code>)}</div><div><b>OBSERVED BGP AS PATHS</b>{ipIntelData.addresses.flatMap(item=>item.bgp_paths).slice(0,24).map((path,index)=><code key={index}>{path.map(asn=>"AS"+asn).join(" → ")}</code>)}</div></div></div>
+              {ipIntelData.addresses.length===0?<div className="scope-warning"><Database size={15}/><span>No public IP addresses were enriched. Check DNS resolution and try again.</span></div>:ipIntelData.addresses.map(address=><article className="ip-intel-card" key={address.ip}>
+                <div className="ip-intel-card-head"><div><span className="section-kicker">IP ADDRESS</span><h3>{address.ip}</h3></div><span className="neutral-chip">NETWORK PROFILE</span></div>
+                <div className="ip-intel-facts">{[["COUNTRY",address.geolocation?.country],["REGION / CITY",[address.geolocation?.regionName,address.geolocation?.city].filter(Boolean).join(" · ")],["ISP",address.geolocation?.isp],["ORGANISATION",address.geolocation?.org],["ASN",address.geolocation?.as],["COORDINATES",address.geolocation?.lat!=null?[address.geolocation.lat,address.geolocation.lon].join(", "):null],["TIME ZONE",address.geolocation?.timezone]].filter(([,value])=>value!=null&&value!=="").map(([label,value])=><div key={String(label)}><small>{String(label)}</small><b>{String(value)}</b></div>)}</div>
+                <div className="ip-intel-subgrid"><div><b>REVERSE DNS</b>{address.reverse_dns.length?address.reverse_dns.map(name=><code key={name}>{name}</code>):<small>No PTR records returned.</small>}</div><div><b>RIPESTAT · NETWORK / ASN</b><pre>{JSON.stringify(address.network,null,2)??"No network data"}</pre></div><div><b>RDAP · REGISTRATION</b><pre>{JSON.stringify(address.rdap,null,2)??"No RDAP data"}</pre></div></div>
+                {address.warnings.map((warning,index)=><div className="ip-intel-warning" key={index}>{warning}</div>)}
+              </article>)}
+              <div className="ip-intel-card"><div className="config-title"><Globe2 size={16}/> CERTIFICATE TRANSPARENCY · RELATED HOSTNAMES</div><div className="related-domain-list">{ipIntelData.related_domains.length?ipIntelData.related_domains.map(name=><code key={name}>{name}</code>):<small>No certificate hostnames returned.</small>}</div><div className="config-title ip-cert-heading">CERTIFICATE RECORDS</div>{ipIntelData.certificates.map((cert,index)=><div className="ip-cert-row" key={String(cert.id??index)}><b>{String(cert.common_name??"Certificate")}</b><small>{String(cert.issuer??"Issuer unavailable")}</small><small>{String(cert.not_before??"")} → {String(cert.not_after??"")}</small></div>)}</div>
+              {ipIntelData.warnings.map((warning,index)=><div className="scope-warning" key={index}><Shield size={15}/><span>{warning}</span></div>)}
+            </>}
           </section>}
           {active === "Overview" && <>
             <section className="hero"><div><div className="eyebrow"><span className="eyebrow-line"/> COMMAND CENTRE <span className="eyebrow-tag">BUILD 0.3.0</span></div><h1>See the network.<br/><em>Understand the surface.</em></h1><p className="hero-copy">A unified workspace for reconnaissance, network diagnostics and security testing. Your tools. One operational picture.</p></div><div className="radar-wrap"><div className="radar"><div className="radar-ring ring-a"/><div className="radar-ring ring-b"/><div className="radar-ring ring-c"/><div className="radar-cross cross-h"/><div className="radar-cross cross-v"/><div className={activeScan?"radar-sweep active":"radar-sweep"}/><div className="radar-center"><Crosshair size={19}/></div><span className="radar-point point-a"/><span className="radar-point point-b"/><span className="radar-point point-c"/></div><div className={"radar-label sensor-"+sensorStatus.toLowerCase()}>LOCAL SENSOR <b>{sensorStatus}</b></div></div></section>
@@ -423,7 +513,7 @@ export default function App() {
             {scan.hosts.length>0 && <div className="parsed-results"><div className="config-title">PARSED HOST & SERVICE RESULTS</div>{scan.hosts.map((host,index)=><div className="parsed-host" key={host.addresses.join("-")+index}><div className="parsed-host-head"><b>{host.hostname??host.addresses.join(", ")??"Unknown host"}</b><span>{host.status??"unknown"}{host.os_guess?" · "+host.os_guess:""}</span></div>{host.ports.length>0?<div className="parsed-ports">{host.ports.map(port=><div className="parsed-port" key={port.protocol+port.port}><b>{port.port}/{port.protocol}</b><span className={port.state==="open"?"port-open":"port-closed"}>{port.state}</span><span>{[port.service,port.product,port.version].filter(Boolean).join(" ")||"Unknown service"}</span></div>)}</div>:<small className="parsed-empty">No port records returned for this host.</small>}</div>)}</div>}
             {scan.discovered_ports.length>0 && <div className="parsed-results"><div className="config-title">RUSTSCAN · DISCOVERED TCP PORTS ({scan.discovered_ports.length})</div><div className="parsed-ports">{scan.discovered_ports.map(port=><div className="parsed-port" key={port}><b>{port}/tcp</b><span className="port-open">open</span><span>TCP listener discovered</span></div>)}</div></div>}
           </>:<div className="empty-preview"><TerminalSquare size={30}/><b>No scan session yet</b><span>Open a scanner workspace, configure a target and confirm execution to start a scan.</span><button className="secondary-button" onClick={()=>setActive("Reconnaissance")}>OPEN NMAP WORKSPACE</button></div>}</div></section>}
-          {![ "Overview","Engagement","Unified Recon","Reconnaissance","Network","MTR","Terminal","FFUF","Feroxbuster","Gobuster","Nikto" ].includes(active) && <section className="workbench"><div className="eyebrow"><span className="eyebrow-line"/> WORKSPACE MODULE</div><h1 className="page-title">{active}</h1><p className="hero-copy">This scanner workspace is queued for a later integration milestone. Its binary is detected in your local inventory.</p><button className="secondary-button" onClick={()=>setActive("Overview")}>BACK TO OVERVIEW</button></section>}
+          {![ "Overview","Engagement","Unified Recon","IP Intelligence","Reconnaissance","Network","MTR","Terminal","FFUF","Feroxbuster","Gobuster","Nikto" ].includes(active) && <section className="workbench"><div className="eyebrow"><span className="eyebrow-line"/> WORKSPACE MODULE</div><h1 className="page-title">{active}</h1><p className="hero-copy">This scanner workspace is queued for a later integration milestone. Its binary is detected in your local inventory.</p><button className="secondary-button" onClick={()=>setActive("Overview")}>BACK TO OVERVIEW</button></section>}
           <section className="bottom-grid"><div className="bottom-card"><div className="bottom-title"><div><Zap size={16}/><b>QUICK ACCESS</b></div><span>PHASE 04</span></div><div className="quick-actions"><button onClick={()=>setActive("Engagement")}><Workflow size={17}/><span><b>New engagement</b><small>One target · unified result graph</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Reconnaissance")}><Radar size={17}/><span><b>Nmap workspace</b><small>Service discovery workflows</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Network")}><Network size={17}/><span><b>RustScan workspace</b><small>Fast TCP port discovery</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("MTR")}><Route size={17}/><span><b>MTR diagnostics</b><small>Route, latency and packet loss</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Unified Recon")}><SearchCode size={17}/><span><b>Unified Recon</b><small>DNS and WHOIS intelligence</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Terminal")}><TerminalSquare size={17}/><span><b>Command centre</b><small>Inspect process output</small></span><ArrowUpRight size={15}/></button></div></div><div className="bottom-card backend-card"><div className="bottom-title"><div><Wifi size={16}/><b>BACKEND TELEMETRY</b></div><span>{health?"LIVE":"OFFLINE"}</span></div><div className="telemetry-row"><span>Service</span><b>{health?.service??"netscope-backend"}</b></div><div className="telemetry-row"><span>Version</span><b>{health?.version??"—"}</b></div><div className="telemetry-row"><span>Process uptime</span><b>{uptime}</b></div><div className="telemetry-row"><span>Transport</span><b>HTTP · 127.0.0.1:8787</b></div></div></section>
           <footer><span>NETSCOPE <b>0.3.0</b> · LOCAL-FIRST SECURITY TOOLING</span><span><span className="footer-dot"/> ALL SYSTEMS MONITORED LOCALLY</span></footer>
         </div>

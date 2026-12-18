@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     env,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::PathBuf,
     process::Stdio,
     sync::{
@@ -113,6 +113,34 @@ struct WebDiscoveryConfig {
 #[derive(Deserialize)]
 struct ReconRequest {
     url: String,
+}
+
+#[derive(Deserialize)]
+struct IpIntelRequest {
+    target: String,
+}
+
+#[derive(Serialize)]
+struct IpIntelAddress {
+    ip: String,
+    rdap: serde_json::Value,
+    network: serde_json::Value,
+    reverse_dns: Vec<String>,
+    geolocation: serde_json::Value,
+    asns: Vec<String>,
+    prefixes: Vec<String>,
+    bgp_paths: Vec<Vec<String>>,
+    warnings: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct IpIntelResult {
+    target: String,
+    hostname: Option<String>,
+    addresses: Vec<IpIntelAddress>,
+    related_domains: Vec<String>,
+    certificates: Vec<serde_json::Value>,
+    warnings: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -500,6 +528,8 @@ fn build_nuclei(config: &NucleiConfig) -> Result<CommandPreview, String> {
 
     // Deliberately small, low-impact allowlist: HTTP security-header/cookie posture only.
     // Explicit files keep template loading predictable and avoid broad vulnerability sweeps.
+    let templates_dir = env::var("NUCLEI_TEMPLATES_DIR")
+        .unwrap_or_else(|_| format!("{}/nuclei-templates", env::var("HOME").unwrap_or_default()));
     let templates = [
         "http-missing-security-headers.yaml",
         "weak-csp-detect.yaml",
@@ -528,7 +558,7 @@ fn build_nuclei(config: &NucleiConfig) -> Result<CommandPreview, String> {
     for template in templates {
         args.extend([
             "-t".into(),
-            format!("/home/dev/nuclei-templates/http/misconfiguration/{template}"),
+            format!("{templates_dir}/http/misconfiguration/{template}"),
         ]);
     }
     Ok(make_preview("nuclei", args))
@@ -909,6 +939,264 @@ fn normalize_url_host(input: &str) -> Result<String, String> {
     }
     .trim_end_matches('.');
     validate_target(host)
+}
+
+async fn fetch_json(url: &str) -> Result<serde_json::Value, String> {
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(9),
+        tokio::process::Command::new("curl")
+            .args([
+                "-fsSL",
+                "--max-time",
+                "8",
+                "-H",
+                "Accept: application/json",
+                url,
+            ])
+            .output(),
+    )
+    .await
+    .map_err(|_| "request timed out".to_string())?
+    .map_err(|error| format!("curl unavailable: {error}"))?;
+    if !output.status.success() {
+        return Err(format!("HTTP request failed ({})", output.status));
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("invalid JSON response: {error}"))
+}
+
+async fn ip_intel_lookup(
+    Json(request): Json<IpIntelRequest>,
+) -> Result<Json<IpIntelResult>, (StatusCode, Json<ErrorBody>)> {
+    let raw = request.target.trim();
+    if raw.is_empty()
+        || raw.len() > 253
+        || raw.starts_with('-')
+        || raw.contains(['/', '?', '#', '@', ' '])
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorBody {
+                error: "Enter a valid hostname or IP address.".into(),
+            }),
+        ));
+    }
+    let (hostname, ips) = if let Ok(ip) = raw.parse::<IpAddr>() {
+        (None, vec![ip])
+    } else {
+        let host = validate_target(raw)
+            .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
+        let mut resolved = Vec::new();
+        for rr in ["A", "AAAA"] {
+            if let Ok(output) = tokio::process::Command::new("dig")
+                .args(["+short", "+time=3", "+tries=1", &host, rr])
+                .output()
+                .await
+            {
+                for line in String::from_utf8_lossy(&output.stdout).lines() {
+                    if let Ok(ip) = line.trim().parse::<IpAddr>() {
+                        if !resolved.contains(&ip) {
+                            resolved.push(ip);
+                        }
+                    }
+                }
+            }
+        }
+        (Some(host), resolved)
+    };
+    if ips.is_empty() {
+        return Ok(Json(IpIntelResult {
+            target: raw.into(),
+            hostname,
+            addresses: vec![],
+            related_domains: vec![],
+            certificates: vec![],
+            warnings: vec!["No A/AAAA addresses resolved for this target.".into()],
+        }));
+    }
+    let mut addresses = Vec::new();
+    let mut warnings = Vec::new();
+    for ip in ips.into_iter().take(16) {
+        let non_public = match ip {
+            IpAddr::V4(value) => {
+                value.is_private()
+                    || value.is_loopback()
+                    || value.is_link_local()
+                    || value.is_unspecified()
+                    || value.is_multicast()
+            }
+            IpAddr::V6(value) => {
+                value.is_loopback()
+                    || value.is_unique_local()
+                    || value.is_unicast_link_local()
+                    || value.is_unspecified()
+                    || value.is_multicast()
+            }
+        };
+        if non_public {
+            addresses.push(IpIntelAddress { ip: ip.to_string(), rdap: serde_json::Value::Null, network: serde_json::Value::Null, reverse_dns: vec![], geolocation: serde_json::Value::Null, asns: vec![], prefixes: vec![], bgp_paths: vec![], warnings: vec!["Private, loopback, link-local, multicast, or unspecified address: public enrichment skipped.".into()] });
+            continue;
+        }
+        let mut ip_warnings = Vec::new();
+        let rdap_url = format!("https://rdap.org/ip/{ip}");
+        let rdap = match fetch_json(&rdap_url).await {
+            Ok(value) => value,
+            Err(error) => {
+                ip_warnings.push(format!("RDAP: {error}"));
+                serde_json::Value::Null
+            }
+        };
+        let ripe_url = format!("https://stat.ripe.net/data/network-info/data.json?resource={ip}");
+        let network = match fetch_json(&ripe_url).await {
+            Ok(value) => value.get("data").cloned().unwrap_or(value),
+            Err(error) => {
+                ip_warnings.push(format!("RIPEstat: {error}"));
+                serde_json::Value::Null
+            }
+        };
+        let geo_url = format!(
+            "http://ip-api.com/json/{ip}?fields=status,message,country,regionName,city,isp,org,as,query,lat,lon,timezone"
+        );
+        let geolocation = match fetch_json(&geo_url).await {
+            Ok(value) => value,
+            Err(error) => {
+                ip_warnings.push(format!("Approximate geolocation: {error}"));
+                serde_json::Value::Null
+            }
+        };
+        let reverse_dns = match tokio::process::Command::new("dig")
+            .args(["+short", "+time=3", "+tries=1", "-x", &ip.to_string()])
+            .output()
+            .await
+        {
+            Ok(output) => String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(|line| line.trim().trim_end_matches('.').to_string())
+                .filter(|line| !line.is_empty())
+                .take(20)
+                .collect(),
+            Err(error) => {
+                ip_warnings.push(format!("Reverse DNS: {error}"));
+                vec![]
+            }
+        };
+        let asns: Vec<String> = network
+            .get("asns")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        item.as_str()
+                            .map(str::to_string)
+                            .or_else(|| item.as_u64().map(|number| number.to_string()))
+                    })
+                    .take(8)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut prefixes = Vec::new();
+        let mut bgp_paths: Vec<Vec<String>> = Vec::new();
+        for asn in asns.iter().take(3) {
+            let announced_url = format!(
+                "https://stat.ripe.net/data/announced-prefixes/data.json?resource=AS{asn}&lod=1"
+            );
+            match fetch_json(&announced_url).await {
+                Ok(value) => {
+                    if let Some(items) = value.pointer("/data/prefixes").and_then(|v| v.as_array())
+                    {
+                        for item in items.iter().take(40) {
+                            if let Some(prefix) = item.get("prefix").and_then(|v| v.as_str()) {
+                                if !prefixes.iter().any(|existing| existing == prefix) {
+                                    prefixes.push(prefix.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    ip_warnings.push(format!("ASN {asn} announced-prefix expansion: {error}"))
+                }
+            }
+        }
+        // Query a bounded sample of BGP RIB entries for the IP's covering prefix.
+        if let Some(prefix) = network.get("prefix").and_then(|v| v.as_str()) {
+            let bgp_url =
+                format!("https://stat.ripe.net/data/bgp-state/data.json?resource={prefix}");
+            match fetch_json(&bgp_url).await {
+                Ok(value) => {
+                    if let Some(items) = value.pointer("/data/bgp_state").and_then(|v| v.as_array())
+                    {
+                        for item in items.iter().take(12) {
+                            let path: Vec<String> = item
+                                .get("path")
+                                .and_then(|v| v.as_array())
+                                .map(|parts| {
+                                    parts
+                                        .iter()
+                                        .filter_map(|part| {
+                                            part.as_str()
+                                                .map(str::to_string)
+                                                .or_else(|| part.as_u64().map(|n| n.to_string()))
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            if path.len() > 1 && !bgp_paths.contains(&path) {
+                                bgp_paths.push(path);
+                            }
+                        }
+                    }
+                }
+                Err(error) => ip_warnings.push(format!("BGP path correlation: {error}")),
+            }
+        }
+        addresses.push(IpIntelAddress {
+            ip: ip.to_string(),
+            rdap,
+            network,
+            reverse_dns,
+            geolocation,
+            asns,
+            prefixes,
+            bgp_paths,
+            warnings: ip_warnings,
+        });
+    }
+    let mut certificates = Vec::new();
+    let mut related_domains = Vec::new();
+    if let Some(host) = hostname.as_deref() {
+        let url = format!("https://crt.sh/?q=%25.{}&output=json", host);
+        match fetch_json(&url).await {
+            Ok(value) => {
+                if let Some(rows) = value.as_array() {
+                    for row in rows.iter().take(100) {
+                        if let Some(name) = row.get("name_value").and_then(|v| v.as_str()) {
+                            for name in name.lines().map(str::trim).filter(|name| !name.is_empty())
+                            {
+                                let name = name.trim_start_matches("*.").to_ascii_lowercase();
+                                if name.len() <= 253 && !related_domains.contains(&name) {
+                                    related_domains.push(name);
+                                }
+                            }
+                        }
+                        if certificates.len() < 25 {
+                            certificates.push(serde_json::json!({"id":row.get("id"),"issuer":row.get("issuer_name"),"not_before":row.get("not_before"),"not_after":row.get("not_after"),"common_name":row.get("common_name")}));
+                        }
+                    }
+                }
+            }
+            Err(error) => warnings.push(format!("Certificate Transparency lookup: {error}")),
+        }
+    }
+    Ok(Json(IpIntelResult {
+        target: raw.into(),
+        hostname,
+        addresses,
+        related_domains,
+        certificates,
+        warnings,
+    }))
 }
 
 async fn recon_resolve(
@@ -1446,6 +1734,7 @@ async fn main() {
         .route("/api/nikto/preview", post(nikto_preview))
         .route("/api/nikto/execute", post(nikto_execute))
         .route("/api/recon/resolve", post(recon_resolve))
+        .route("/api/ip-intel/lookup", post(ip_intel_lookup))
         .route("/api/scans", get(list_scans))
         .with_state(state)
         .layer(cors)

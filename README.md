@@ -15,6 +15,24 @@ NetScope is a local-first visual command centre for authorised security testing.
 - Shared supervised process execution, two-scan concurrency limit and persistent JSON scan history.
 - Legacy Python Wi-Fi telemetry and tests preserved.
 
+## Install on Debian, Linux Mint, Ubuntu or Arch/Omarchy
+
+Clone the repository, enter it, and run the bootstrap installer:
+
+```bash
+git clone https://github.com/SirDevraaj/NetScope.git
+cd NetScope
+chmod +x setup.sh launch.sh
+./setup.sh
+./launch.sh
+```
+
+`setup.sh` detects the distribution and uses APT (Debian/Ubuntu/Linux Mint) or pacman (Arch/Omarchy). It installs build dependencies, Rust, a Vite-compatible Node.js runtime, scanner packages and missing official scanner release binaries, then builds the backend and frontend. Existing scanner binaries are left in place. Package installation may ask for your sudo password.
+
+`launch.sh` starts the backend and frontend on loopback only. Keep that terminal open; press Ctrl+C to stop both services. Open http://127.0.0.1:5173. Runtime logs are written to `data/logs/` and scan history remains under `data/history/`.
+
+The installer requires an internet connection and x86_64 Linux. It does not configure firewall rules, enable remote access, run NetScope as root, or grant scanner capabilities automatically. If a distribution repository does not provide a scanner package, the installer reports it rather than silently claiming it was installed.
+
 ## Run locally
 
 Terminal 1 — Rust backend:

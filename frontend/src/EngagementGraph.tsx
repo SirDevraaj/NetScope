@@ -17,6 +17,9 @@ const NODE_STYLE: Record<string, NodeStyle> = {
   "TCP PORT": { color: "#dfc17a", fill: "#282112" },
   SERVICE: { color: "#b4a6ec", fill: "#1e1a30" },
   "NUCLEI FINDING": { color: "#e69a82", fill: "#2b1916" },
+  ASN: { color: "#d69af0", fill: "#281b31" },
+  "BGP PREFIX": { color: "#e5a86f", fill: "#302316" },
+  "RELATED DOMAIN": { color: "#9de477", fill: "#1b3020" },
 };
 
 function initialLayout(nodes: GraphNode[], edges: GraphEdge[]): Record<string, Point> {
