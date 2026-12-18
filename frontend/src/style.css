@@ -24,3 +24,55 @@
 .parsed-port b{color:#d2e4d5;font-weight:500}
 .port-open{color:#a5f36b}.port-closed{color:#c18d76}
 .parsed-empty{display:block;padding:10px 12px;color:#75847a;font-size:10px}
+
+/* Unified engagement orchestration and entity graph */
+.engagement-intake{margin-top:24px;padding:18px;border:1px solid #304735;border-radius:8px;background:linear-gradient(120deg,#111c15,#0c120e)}
+.engagement-intake .config-title{margin-bottom:13px}
+.engagement-consent{margin-top:7px}
+.engagement-consent .confirm-check{margin:8px 0!important}
+.engagement-stages{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.engagement-stages span{font:8px var(--mono);letter-spacing:.5px;color:#a5d59f;border:1px solid #2b4431;background:#101a13;padding:6px 8px;border-radius:4px}
+.engagement-layout{display:grid;grid-template-columns:1fr 1.05fr;gap:14px;margin-top:15px;align-items:start}
+.engagement-results,.engagement-graph{min-width:0;border:1px solid var(--line);border-radius:8px;background:#0c120e;padding:15px}
+.engagement-results>.config-title,.engagement-graph>.config-title{margin-bottom:12px}
+.engagement-event{display:flex;gap:10px;padding:12px 0;border-top:1px solid #1c2920}
+.event-marker{width:24px;height:24px;flex:none;border:1px solid #35513b;border-radius:50%;display:grid;place-items:center;color:#a5f36b;background:#142119}
+.event-marker.running{animation:eng-pulse 1.8s infinite}
+.event-marker.error{color:#e5a28c;border-color:#654238;background:#281813}
+@keyframes eng-pulse{50%{box-shadow:0 0 0 5px #8de17812}}
+.event-body{min-width:0;flex:1}
+.event-meta{font:8px var(--mono);letter-spacing:.9px;color:#9bd18e;margin-bottom:5px}
+.event-meta span{color:#65766a;margin-left:7px}
+.event-body>b{font-size:11px;color:#d6e3d8}
+.event-body pre{white-space:pre-wrap;word-break:break-word;font:9px/1.6 var(--mono);color:#819489;margin:6px 0 0;max-height:115px;overflow:auto}
+.event-status{font:8px var(--mono);text-transform:uppercase;color:#a5f36b}
+.event-status.running{color:#e0bd70}.event-status.error{color:#e5a28c}
+.engagement-results .empty-preview,.engagement-graph .empty-preview{min-height:210px}
+.graph-root{display:flex;justify-content:center;padding:17px 0 10px}
+.graph-node{display:flex;flex-direction:column;gap:6px;min-width:130px;max-width:230px;padding:11px 13px;border:1px solid #426744;background:#14251a;border-radius:7px;box-shadow:0 0 22px #67c76c12}
+.graph-node small{font:8px var(--mono);letter-spacing:1px;color:#91be91}
+.graph-node b{font:10px var(--mono);color:#e0eee1;overflow-wrap:anywhere}
+.domain-node{min-width:190px;border-color:#70a85d;background:#1c3020;text-align:center}
+.ip-node{border-color:#376b79;background:#112128}
+.ip-node small{color:#79c8d8}
+.port-node{border-color:#7a6941;background:#241f13}
+.port-node small{color:#d6b976}
+.service-node{border-color:#514b80;background:#1c1a2c}
+.service-node small{color:#b1aaf1}
+.graph-links{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;padding-top:10px;border-top:1px dashed #304236}
+.graph-entity{display:flex;flex-direction:column;align-items:center;gap:5px;min-width:0}
+.graph-edge-label{font:8px var(--mono);color:#77897b}
+.graph-legend{display:flex;flex-wrap:wrap;gap:13px;margin-top:17px;padding-top:12px;border-top:1px solid #1e2b22}
+.graph-legend span{font:8px var(--mono);color:#819085;display:flex;align-items:center;gap:6px}
+.graph-legend i{display:inline-block;width:7px;height:7px;border-radius:50%;background:#8bc66c}
+.graph-legend .legend-ip{background:#6ec3d5}.graph-legend .legend-service{background:#b4a6ec}
+@media(max-width:1000px){.engagement-layout{grid-template-columns:1fr}}
+
+/* Hub-and-spoke connectors for the live engagement entity graph. */
+.graph-root{position:relative;padding-bottom:18px}
+.graph-root:after{content:"";position:absolute;left:50%;bottom:0;height:18px;width:1px;background:#4c7754}
+.graph-links{position:relative;padding-top:22px}
+.graph-links:before{content:"";position:absolute;top:0;left:50%;height:9px;width:1px;background:#4c7754}
+.graph-entity{position:relative;padding-top:13px}
+.graph-entity:before{content:"";position:absolute;top:0;left:50%;height:13px;width:1px;background:#4c7754}
+.graph-node{position:relative;z-index:1}

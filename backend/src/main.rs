@@ -96,6 +96,11 @@ struct MtrConfig {
 }
 
 #[derive(Deserialize)]
+struct WhatWebConfig {
+    target: String,
+}
+
+#[derive(Deserialize)]
 struct ReconRequest {
     url: String,
 }
@@ -426,6 +431,89 @@ fn build_mtr(config: &MtrConfig) -> Result<CommandPreview, String> {
     ))
 }
 
+fn build_whatweb(config: &WhatWebConfig) -> Result<CommandPreview, String> {
+    let raw = config.target.trim();
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw.chars().any(char::is_whitespace)
+        || raw.contains('@')
+        || raw.starts_with('-')
+    {
+        return Err("Provide a valid HTTP(S) URL or hostname without credentials.".into());
+    }
+    let target = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    };
+    let (scheme, _) = target
+        .split_once("://")
+        .ok_or("Target must be an HTTP(S) URL.")?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return Err("Only HTTP and HTTPS targets are accepted.".into());
+    }
+    normalize_url_host(&target)?;
+    Ok(make_preview(
+        "whatweb",
+        vec![
+            "--color=never".into(),
+            "--no-errors".into(),
+            "-a".into(),
+            "1".into(),
+            target,
+        ],
+    ))
+}
+
+async fn whatweb_preview(
+    Json(request): Json<WhatWebConfig>,
+) -> Result<Json<CommandPreview>, (StatusCode, Json<ErrorBody>)> {
+    build_whatweb(&request)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))
+}
+
+async fn execute_whatweb(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ExecuteRequest<WhatWebConfig>>,
+) -> Result<Json<ScanRecord>, (StatusCode, Json<ErrorBody>)> {
+    if !request.confirmed {
+        return Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            Json(ErrorBody {
+                error: "Explicit operator confirmation is required.".into(),
+            }),
+        ));
+    }
+    let preview = build_whatweb(&request.config)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
+    let binary = locate("whatweb").ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: "WhatWeb is not installed or not available in PATH.".into(),
+            }),
+        )
+    })?;
+    let id = reserve_scan(
+        &state,
+        "whatweb",
+        &request.config.target,
+        &preview,
+        "WhatWeb fingerprinting started with aggression level 1.",
+    )
+    .await?;
+    tokio::spawn(run_managed_process(
+        state.clone(),
+        id.clone(),
+        binary,
+        preview,
+        "plain",
+    ));
+    let scans = state.scans.lock().await;
+    Ok(Json(scans.get(&id).expect("scan reserved").clone()))
+}
+
 async fn mtr_preview(
     Json(request): Json<MtrConfig>,
 ) -> Result<Json<CommandPreview>, (StatusCode, Json<ErrorBody>)> {
@@ -675,12 +763,27 @@ fn parse_nmap_xml(xml: &str) -> Result<Vec<HostFinding>, String> {
 
 fn parse_rustscan_ports(output: &str) -> Vec<u16> {
     let mut ports = Vec::new();
-    for line in output.lines().filter(|line| line.contains("open ")) {
-        for token in line.split_whitespace() {
-            let value = token.trim_matches(|c: char| !c.is_ascii_digit());
-            if let Ok(port) = value.parse::<u16>() {
-                if port > 0 {
-                    ports.push(port);
+    for line in output.lines() {
+        // Current RustScan greppable output: "127.0.0.1 -> [22,80,443]".
+        // Parse only the right-hand list so octets from the host IP are never mistaken for ports.
+        if let Some((_, values)) = line.split_once("->") {
+            for token in values.split(|c: char| !c.is_ascii_digit()) {
+                if let Ok(port) = token.parse::<u16>() {
+                    if port > 0 {
+                        ports.push(port);
+                    }
+                }
+            }
+            continue;
+        }
+        // Compatibility with older greppable versions that emit "Open <port>".
+        if line.contains("open ") {
+            for token in line.split_whitespace() {
+                let value = token.trim_matches(|c: char| !c.is_ascii_digit());
+                if let Ok(port) = value.parse::<u16>() {
+                    if port > 0 {
+                        ports.push(port);
+                    }
                 }
             }
         }
@@ -1013,6 +1116,8 @@ async fn main() {
         .route("/api/rustscan/execute", post(execute_rustscan))
         .route("/api/mtr/preview", post(mtr_preview))
         .route("/api/mtr/execute", post(execute_mtr))
+        .route("/api/whatweb/preview", post(whatweb_preview))
+        .route("/api/whatweb/execute", post(execute_whatweb))
         .route("/api/recon/resolve", post(recon_resolve))
         .route("/api/scans", get(list_scans))
         .with_state(state)
@@ -1167,6 +1272,12 @@ mod tests {
     }
 
     #[test]
+    fn parses_current_rustscan_arrow_port_list_without_ip_octets() {
+        let ports = parse_rustscan_ports("127.0.0.1 -> [631,1716,5173,8787]");
+        assert_eq!(ports, vec![631, 1716, 5173, 8787]);
+    }
+
+    #[test]
     fn rejects_malformed_nmap_xml() {
         assert!(parse_nmap_xml("<nmaprun><host>").is_err());
     }
@@ -1194,6 +1305,23 @@ mod tests {
             interval_seconds: 1,
         };
         assert!(build_mtr(&config).is_err());
+    }
+
+    #[test]
+    fn builds_safe_whatweb_preview_for_http_target() {
+        let preview = build_whatweb(&WhatWebConfig {
+            target: "http://example.com/path".into(),
+        })
+        .unwrap();
+        assert_eq!(preview.executable, "whatweb");
+        assert!(preview.args.contains(&"--no-errors".into()));
+        assert!(preview.args.contains(&"http://example.com/path".into()));
+        assert!(
+            build_whatweb(&WhatWebConfig {
+                target: "javascript://example.com".into()
+            })
+            .is_err()
+        );
     }
 
     #[test]
