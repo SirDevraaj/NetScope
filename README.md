@@ -7,12 +7,12 @@ NetScope is a local-first visual command centre for authorised security testing.
 - React + TypeScript + Vite visual dashboard.
 - Rust + Axum + Tokio backend.
 - Local CLI scanner inventory.
-- Nmap configuration workspace with target, ports, timing and scan profile controls.
+- Nmap configuration workspace with target, optional custom ports (Nmap defaults when blank), timing, scan profile and optional OS detection.
 - Rust-generated command preview using an executable path and argument vector.
 - Explicit confirmation required by the backend before execution.
 - Supervised Nmap process with output capture, a two-scan concurrency limit and a 300-second timeout.
 - Scan registry and live terminal view (frontend polls scan status/output).
-- Target and port validation with Rust unit tests.
+- Target and optional port validation with Rust unit tests, including OS-detection argv coverage.
 - Existing Python Wi-Fi telemetry and its tests preserved as legacy/reference code.
 
 ## Current scanner support
@@ -62,7 +62,7 @@ cd .. && .venv/bin/python -m unittest discover -s tests -v
 ## Security design constraints
 
 - Scanner invocation uses a fixed executable path resolved from PATH plus separate arguments. No shell is used.
-- Target and ports are validated server-side.
+- Target and optional custom ports are validated server-side; blank ports omit `-p` and use Nmap defaults.
 - Execution requires explicit operator confirmation.
 - Concurrent scan count and execution timeout are bounded.
 - Only scan targets you own or have explicit permission to test.

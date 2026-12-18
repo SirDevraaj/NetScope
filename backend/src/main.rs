@@ -71,8 +71,9 @@ enum NmapProfile {
 #[derive(Deserialize)]
 struct NmapConfig {
     target: String,
-    ports: String,
+    ports: Option<String>,
     profile: NmapProfile,
+    os_detection: bool,
     timing: u8,
 }
 
@@ -247,20 +248,22 @@ fn shell_quote(value: &str) -> String {
 
 fn build_nmap(config: &NmapConfig) -> Result<CommandPreview, String> {
     let target = validate_target(&config.target)?;
-    let ports = validate_ports(&config.ports)?;
+    let ports = config.ports.as_deref().map(validate_ports).transpose()?;
     if config.timing > 4 {
         return Err("Timing template must be between 0 and 4.".into());
     }
-    let mut args = vec![
-        "-n".into(),
-        format!("-T{}", config.timing),
-        "-p".into(),
-        ports,
-    ];
+    let mut args = vec!["-n".into(), format!("-T{}", config.timing)];
+    if let Some(ports) = ports.filter(|value| !value.is_empty()) {
+        args.push("-p".into());
+        args.push(ports);
+    }
     match config.profile {
         NmapProfile::Quick => args.push("-sT".into()),
         NmapProfile::Standard => args.extend(["-sV".into(), "--version-light".into()]),
         NmapProfile::Service => args.extend(["-sV".into(), "-sC".into()]),
+    }
+    if config.os_detection {
+        args.push("-O".into());
     }
     args.push(target);
     let display = std::iter::once("nmap".to_string())
@@ -491,8 +494,13 @@ mod tests {
     fn config(target: &str, ports: &str) -> NmapConfig {
         NmapConfig {
             target: target.into(),
-            ports: ports.into(),
+            ports: if ports.is_empty() {
+                None
+            } else {
+                Some(ports.into())
+            },
             profile: NmapProfile::Standard,
+            os_detection: false,
             timing: 3,
         }
     }
@@ -542,6 +550,21 @@ mod tests {
                 "127.0.0.1"
             ]
         );
+    }
+
+    #[test]
+    fn omits_port_flag_when_ports_are_unspecified() {
+        let preview = build_nmap(&config("127.0.0.1", "")).unwrap();
+        assert!(!preview.args.iter().any(|arg| arg == "-p"));
+        assert!(preview.args.contains(&"127.0.0.1".to_string()));
+    }
+
+    #[test]
+    fn includes_os_detection_flag_when_enabled() {
+        let mut cfg = config("127.0.0.1", "80");
+        cfg.os_detection = true;
+        let preview = build_nmap(&cfg).unwrap();
+        assert!(preview.args.contains(&"-O".to_string()));
     }
 
     #[test]

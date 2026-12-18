@@ -2,13 +2,13 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Activity, ArrowUpRight, Bell, Boxes, Check, ChevronDown, CircleDot,
   Crosshair, Gauge, Globe2, Layers3, Network, Radar, RefreshCw, Search,
-  Shield, ShieldCheck, TerminalSquare, Wifi, Zap, Play, Copy, AlertTriangle,
+  Shield, ShieldCheck, TerminalSquare, Wifi, Zap, Play, Copy,
 } from "lucide-react";
 
 type Health = { status: string; service: string; version: string; uptime_seconds: number };
 type Tool = { id: string; name: string; binary: string; category: string; installed: boolean; path: string | null };
 type ToolResponse = { tools: Tool[]; installed: number; total: number };
-type NmapConfig = { target: string; ports: string; profile: "quick" | "standard" | "service"; timing: number };
+type NmapConfig = { target: string; ports?: string; profile: "quick" | "standard" | "service"; os_detection: boolean; timing: number };
 type Preview = { executable: string; args: string[]; display: string };
 type Scan = { id: string; target: string; command: Preview; status: string; output: string[]; started_at: number; finished_at: number | null; exit_code: number | null; error: string | null };
 
@@ -33,7 +33,8 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [clock, setClock] = useState(new Date());
   const [target, setTarget] = useState("scanme.nmap.org");
-  const [ports, setPorts] = useState("22,80,443");
+  const [ports, setPorts] = useState("");
+  const [osDetection, setOsDetection] = useState(false);
   const [profile, setProfile] = useState<NmapConfig["profile"]>("standard");
   const [timing, setTiming] = useState(3);
   const [preview, setPreview] = useState<Preview | null>(null);
@@ -88,7 +89,7 @@ export default function App() {
     try {
       const response = await fetch("/api/nmap/preview", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ target, ports, profile, timing } satisfies NmapConfig),
+        body: JSON.stringify({ target, ...(ports.trim() ? { ports: ports.trim() } : {}), profile, os_detection: osDetection, timing } satisfies NmapConfig),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ?? "Unable to build command preview");
@@ -102,7 +103,7 @@ export default function App() {
     try {
       const response = await fetch("/api/nmap/execute", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ config: { target, ports, profile, timing }, confirmed: true }),
+        body: JSON.stringify({ config: { target, ...(ports.trim() ? { ports: ports.trim() } : {}), profile, os_detection: osDetection, timing }, confirmed: true }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ?? "Scan could not be started");
@@ -147,10 +148,10 @@ export default function App() {
             <h1 className="page-title">Nmap <em>scanner</em></h1><p className="hero-copy">Configure a scan visually. NetScope builds the argument vector and displays the exact command before execution.</p>
             <div className="config-grid">
               <div className="config-card"><div className="config-title"><Crosshair size={16}/> TARGET CONFIGURATION</div><label>Target host / IP / CIDR</label><input className="field" value={target} onChange={e=>setTarget(e.target.value)} placeholder="192.0.2.10"/>
-                <div className="field-row"><div><label>Ports</label><input className="field" value={ports} onChange={e=>setPorts(e.target.value)} placeholder="22,80,443"/></div><div><label>Timing template</label><select className="field" value={timing} onChange={e=>setTiming(Number(e.target.value))}><option value={0}>T0 · Paranoid</option><option value={1}>T1 · Sneaky</option><option value={2}>T2 · Polite</option><option value={3}>T3 · Normal</option><option value={4}>T4 · Aggressive</option></select></div></div>
+                <div className="field-row"><div><label>Ports <span className="optional-label">OPTIONAL</span></label><input className="field" value={ports} onChange={e=>setPorts(e.target.value)} placeholder="Default ports (leave empty)"/></div><div><label>Timing template</label><select className="field" value={timing} onChange={e=>setTiming(Number(e.target.value))}><option value={0}>T0 · Paranoid</option><option value={1}>T1 · Sneaky</option><option value={2}>T2 · Polite</option><option value={3}>T3 · Normal</option><option value={4}>T4 · Aggressive</option></select></div></div>
                 <label>Scan profile</label><div className="profile-options">{([{value:"quick",title:"Quick connect",desc:"TCP connect scan"},{value:"standard",title:"Service detect",desc:"Lightweight version detection"},{value:"service",title:"Service + scripts",desc:"Version detection and default scripts"}] as const).map(p=><button key={p.value} className={profile===p.value?"profile-option selected":"profile-option"} onClick={()=>setProfile(p.value)}><b>{p.title}</b><small>{p.desc}</small></button>)}</div>
-                <div className="scope-warning"><AlertTriangle size={16}/><span>Only scan targets you own or have explicit permission to assess. Confirm scope before continuing.</span></div>
-                <button className="primary-button" onClick={()=>void requestPreview()}><TerminalSquare size={16}/> GENERATE COMMAND PREVIEW</button>
+
+                <label className="toggle-option"><input type="checkbox" checked={osDetection} onChange={e=>setOsDetection(e.target.checked)}/><span><b>OS detection</b><small>Add -O to the generated Nmap command. May require elevated privileges and a suitable network response.</small></span></label>\n                <button className="primary-button" onClick={()=>void requestPreview()}><TerminalSquare size={16}/> GENERATE COMMAND PREVIEW</button>
                 {previewError && <div className="error-message">{previewError}</div>}
               </div>
               <div className="preview-card"><div className="config-title"><TerminalSquare size={16}/> COMMAND PREVIEW <span className="preview-mode">NO EXECUTION</span></div>{preview ? <><p className="preview-caption">The command below is generated by the Rust backend from your selected configuration.</p><pre className="command-block"><span className="prompt">$ </span>{preview.display}</pre><div className="preview-actions"><button className="secondary-button" onClick={()=>void copyCommand()}><Copy size={14}/>{copied?"COPIED":"COPY COMMAND"}</button><button className="secondary-button" onClick={()=>{setPreview(null);setConfirmed(false)}}>RESET</button></div><label className="confirm-check"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/><span>I confirm this target is within my authorised testing scope.</span></label><button className="execute-button" disabled={!confirmed || scanBusy} onClick={()=>void executeScan()}><Play size={15}/>{scanBusy?"STARTING…":"CONFIRM & EXECUTE SCAN"}</button></> : <div className="empty-preview"><TerminalSquare size={30}/><b>Awaiting configuration</b><span>Fill the target and scan options, then generate a command preview. Nothing executes at this stage.</span></div>}</div>
