@@ -106,6 +106,11 @@ struct NucleiConfig {
 }
 
 #[derive(Deserialize)]
+struct WebDiscoveryConfig {
+    target: String,
+}
+
+#[derive(Deserialize)]
 struct ReconRequest {
     url: String,
 }
@@ -625,6 +630,205 @@ async fn execute_whatweb(
     ));
     let scans = state.scans.lock().await;
     Ok(Json(scans.get(&id).expect("scan reserved").clone()))
+}
+
+fn build_web_discovery(tool: &str, config: &WebDiscoveryConfig) -> Result<CommandPreview, String> {
+    let raw = config.target.trim();
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw.chars().any(char::is_whitespace)
+        || raw.contains('@')
+        || raw.starts_with('-')
+        || raw.contains('?')
+        || raw.contains('#')
+    {
+        return Err(
+            "Provide an HTTP(S) URL or hostname without credentials, query strings or fragments."
+                .into(),
+        );
+    }
+    let target = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    };
+    let (scheme, _) = target
+        .split_once("://")
+        .ok_or("Target must be an HTTP(S) URL.")?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return Err("Only HTTP and HTTPS targets are accepted.".into());
+    }
+    normalize_url_host(&target)?;
+    let base = target.trim_end_matches('/');
+    let wordlist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("data/web-small.txt");
+    let metadata = std::fs::metadata(&wordlist)
+        .map_err(|_| "NetScope bundled web wordlist is missing.".to_string())?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 1_000_000 {
+        return Err("Bundled wordlist failed its size or file-type check.".into());
+    }
+    let wordlist = wordlist.to_string_lossy().to_string();
+
+    let args = match tool {
+        "ffuf" => vec![
+            "-w".into(),
+            wordlist,
+            "-u".into(),
+            format!("{base}/FUZZ"),
+            "-rate".into(),
+            "15".into(),
+            "-t".into(),
+            "10".into(),
+            "-maxtime".into(),
+            "180".into(),
+            "-noninteractive".into(),
+            "-s".into(),
+        ],
+        "feroxbuster" => vec![
+            "-u".into(),
+            base.into(),
+            "-w".into(),
+            wordlist,
+            "--rate-limit".into(),
+            "15".into(),
+            "--threads".into(),
+            "5".into(),
+            "--time-limit".into(),
+            "180s".into(),
+            "--no-state".into(),
+            "--silent".into(),
+        ],
+        "gobuster" => vec![
+            "dir".into(),
+            "-u".into(),
+            base.into(),
+            "-w".into(),
+            wordlist,
+            "-t".into(),
+            "5".into(),
+            "--delay".into(),
+            "100ms".into(),
+            "--timeout".into(),
+            "10s".into(),
+            "--no-error".into(),
+            "-q".into(),
+            "--no-color".into(),
+        ],
+        "nikto" => vec![
+            "-host".into(),
+            base.into(),
+            "-maxtime".into(),
+            "180s".into(),
+            "-nointeractive".into(),
+            "-ask".into(),
+            "no".into(),
+            "-Tuning".into(),
+            "123b".into(),
+        ],
+        _ => return Err("Unsupported web scanner.".into()),
+    };
+    Ok(make_preview(tool, args))
+}
+
+async fn web_discovery_preview(
+    tool: &'static str,
+    request: WebDiscoveryConfig,
+) -> Result<Json<CommandPreview>, (StatusCode, Json<ErrorBody>)> {
+    build_web_discovery(tool, &request)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))
+}
+
+async fn web_discovery_execute(
+    state: Arc<AppState>,
+    tool: &'static str,
+    request: ExecuteRequest<WebDiscoveryConfig>,
+) -> Result<Json<ScanRecord>, (StatusCode, Json<ErrorBody>)> {
+    if !request.confirmed {
+        return Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            Json(ErrorBody {
+                error: "Explicit operator confirmation is required.".into(),
+            }),
+        ));
+    }
+    let preview = build_web_discovery(tool, &request.config)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
+    let binary_name = match tool {
+        "ffuf" => "ffuf",
+        "feroxbuster" => "feroxbuster",
+        "gobuster" => "gobuster",
+        "nikto" => "nikto",
+        _ => unreachable!(),
+    };
+    let binary = locate(binary_name).ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: format!("{binary_name} is not installed or not available in PATH."),
+            }),
+        )
+    })?;
+    let message = match tool {
+        "nikto" => "Nikto started with a bounded three-minute assessment profile.",
+        _ => {
+            "Content discovery started with NetScope's small bundled wordlist and a bounded request rate."
+        }
+    };
+    let id = reserve_scan(&state, tool, &request.config.target, &preview, message).await?;
+    tokio::spawn(run_managed_process(
+        state.clone(),
+        id.clone(),
+        binary,
+        preview,
+        "plain",
+    ));
+    let scans = state.scans.lock().await;
+    Ok(Json(scans.get(&id).expect("scan reserved").clone()))
+}
+
+async fn ffuf_preview(
+    Json(request): Json<WebDiscoveryConfig>,
+) -> Result<Json<CommandPreview>, (StatusCode, Json<ErrorBody>)> {
+    web_discovery_preview("ffuf", request).await
+}
+async fn feroxbuster_preview(
+    Json(request): Json<WebDiscoveryConfig>,
+) -> Result<Json<CommandPreview>, (StatusCode, Json<ErrorBody>)> {
+    web_discovery_preview("feroxbuster", request).await
+}
+async fn gobuster_preview(
+    Json(request): Json<WebDiscoveryConfig>,
+) -> Result<Json<CommandPreview>, (StatusCode, Json<ErrorBody>)> {
+    web_discovery_preview("gobuster", request).await
+}
+async fn nikto_preview(
+    Json(request): Json<WebDiscoveryConfig>,
+) -> Result<Json<CommandPreview>, (StatusCode, Json<ErrorBody>)> {
+    web_discovery_preview("nikto", request).await
+}
+async fn ffuf_execute(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ExecuteRequest<WebDiscoveryConfig>>,
+) -> Result<Json<ScanRecord>, (StatusCode, Json<ErrorBody>)> {
+    web_discovery_execute(state, "ffuf", request).await
+}
+async fn feroxbuster_execute(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ExecuteRequest<WebDiscoveryConfig>>,
+) -> Result<Json<ScanRecord>, (StatusCode, Json<ErrorBody>)> {
+    web_discovery_execute(state, "feroxbuster", request).await
+}
+async fn gobuster_execute(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ExecuteRequest<WebDiscoveryConfig>>,
+) -> Result<Json<ScanRecord>, (StatusCode, Json<ErrorBody>)> {
+    web_discovery_execute(state, "gobuster", request).await
+}
+async fn nikto_execute(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ExecuteRequest<WebDiscoveryConfig>>,
+) -> Result<Json<ScanRecord>, (StatusCode, Json<ErrorBody>)> {
+    web_discovery_execute(state, "nikto", request).await
 }
 
 async fn mtr_preview(
@@ -1233,6 +1437,14 @@ async fn main() {
         .route("/api/whatweb/execute", post(execute_whatweb))
         .route("/api/nuclei/preview", post(nuclei_preview))
         .route("/api/nuclei/execute", post(execute_nuclei))
+        .route("/api/ffuf/preview", post(ffuf_preview))
+        .route("/api/ffuf/execute", post(ffuf_execute))
+        .route("/api/feroxbuster/preview", post(feroxbuster_preview))
+        .route("/api/feroxbuster/execute", post(feroxbuster_execute))
+        .route("/api/gobuster/preview", post(gobuster_preview))
+        .route("/api/gobuster/execute", post(gobuster_execute))
+        .route("/api/nikto/preview", post(nikto_preview))
+        .route("/api/nikto/execute", post(nikto_execute))
         .route("/api/recon/resolve", post(recon_resolve))
         .route("/api/scans", get(list_scans))
         .with_state(state)
@@ -1473,6 +1685,70 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn builds_bounded_web_discovery_commands() {
+        for tool in ["ffuf", "feroxbuster", "gobuster", "nikto"] {
+            let preview = build_web_discovery(
+                tool,
+                &WebDiscoveryConfig {
+                    target: "https://127.0.0.1:8443/app/".into(),
+                },
+            )
+            .unwrap();
+            assert_eq!(preview.executable, tool);
+            assert!(
+                preview.args.iter().any(|arg| arg.contains("web-small.txt")) || tool == "nikto"
+            );
+            assert!(
+                !preview
+                    .args
+                    .iter()
+                    .any(|arg| arg.starts_with(';') || arg.contains("&&"))
+            );
+        }
+        let ffuf = build_web_discovery(
+            "ffuf",
+            &WebDiscoveryConfig {
+                target: "example.com".into(),
+            },
+        )
+        .unwrap();
+        assert!(ffuf.args.windows(2).any(|pair| pair == ["-rate", "15"]));
+        let nikto = build_web_discovery(
+            "nikto",
+            &WebDiscoveryConfig {
+                target: "example.com".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            nikto
+                .args
+                .windows(2)
+                .any(|pair| pair == ["-maxtime", "180s"])
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_web_discovery_targets() {
+        for target in [
+            "-u",
+            "javascript://example.com",
+            "https://user:pass@example.com",
+            "https://example.com/?x=1",
+        ] {
+            assert!(
+                build_web_discovery(
+                    "ffuf",
+                    &WebDiscoveryConfig {
+                        target: target.into()
+                    }
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

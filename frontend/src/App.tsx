@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { EngagementGraph } from "./EngagementGraph";
 import "./unified-recon.css";
+import "./web-discovery.css";
 import {
   Activity, ArrowUpRight, Bell, Boxes, Check, ChevronDown, CircleDot,
   Crosshair, Gauge, Globe2, Layers3, Network, Radar, RefreshCw, Search,
@@ -69,7 +70,7 @@ export default function App() {
   const [engagementEvents, setEngagementEvents] = useState<{id:number;team:string;title:string;detail:string;status:"running"|"complete"|"error"}[]>([]);
   const [graphNodes, setGraphNodes] = useState<{id:string;kind:string;label:string}[]>([]);
   const [graphEdges, setGraphEdges] = useState<{from:string;to:string;label:string}[]>([]);
-  const scannerTool = active === "Network" ? "rustscan" : active === "MTR" ? "mtr" : "nmap";
+  const scannerTool = active === "Network" ? "rustscan" : active === "MTR" ? "mtr" : ({ FFUF: "ffuf", Feroxbuster: "feroxbuster", Gobuster: "gobuster", Nikto: "nikto" } as Record<string,string>)[active] ?? "nmap";
 
   async function refresh() {
     try {
@@ -114,6 +115,7 @@ export default function App() {
   function configFor(tool: string) {
     if (tool === "rustscan") return ({ target, ...(ports.trim() ? { ports: ports.trim() } : {}), batch_size: batchSize, timeout_ms: timeoutMs, tries } satisfies RustScanConfig);
     if (tool === "mtr") return ({ target, cycles: mtrCycles, interval_seconds: mtrInterval } satisfies MtrConfig);
+    if (["ffuf", "feroxbuster", "gobuster", "nikto"].includes(tool)) return { target };
     return ({ target, ...(ports.trim() ? { ports: ports.trim() } : {}), profile, os_detection: osDetection, timing } satisfies NmapConfig);
   }
 
@@ -270,8 +272,9 @@ export default function App() {
   }
 
   function openScanner(tool: string) {
-    setActive(tool === "nmap" ? "Reconnaissance" : tool === "rustscan" ? "Network" : tool === "mtr" ? "MTR" : "Overview");
-    setTarget("scanme.nmap.org"); setPorts(""); setPreview(null); setPreviewError(""); setConfirmed(false);
+    setActive(tool === "nmap" ? "Reconnaissance" : tool === "rustscan" ? "Network" : tool === "mtr" ? "MTR" : ({ ffuf: "FFUF", feroxbuster: "Feroxbuster", gobuster: "Gobuster", nikto: "Nikto" } as Record<string,string>)[tool] ?? "Overview");
+    setTarget(["ffuf", "feroxbuster", "gobuster", "nikto"].includes(tool) ? "https://example.com" : "scanme.nmap.org");
+    setPorts(""); setPreview(null); setPreviewError(""); setConfirmed(false);
   }
 
   const activeScan = scan?.status === "running";
@@ -312,13 +315,47 @@ export default function App() {
     </section>;
   };
 
+
+  const renderWebWorkspace = (tool: "ffuf" | "feroxbuster" | "gobuster" | "nikto") => {
+    const details = {
+      ffuf: { title: "FFUF", subtitle: "Fast web fuzzer", description: "Discover common web paths using a small bundled wordlist. NetScope caps the request rate and runtime.", note: "15 requests/second · 10 workers · 3-minute maximum." },
+      feroxbuster: { title: "Feroxbuster", subtitle: "Recursive content discovery", description: "Discover web content with bounded recursion, a small bundled wordlist and a conservative worker profile.", note: "15 requests/second · 5 workers · 3-minute maximum." },
+      gobuster: { title: "Gobuster", subtitle: "Directory enumeration", description: "Enumerate common directories and files using a small bundled wordlist and request delay.", note: "5 workers · 100 ms delay · 10-second request timeout." },
+      nikto: { title: "Nikto", subtitle: "Web server assessment", description: "Run a time-bounded web server configuration and exposure assessment. Potential findings require manual validation.", note: "Three-minute hard cap · selected test families exclude DoS checks." },
+    }[tool];
+    return <section className="workbench">
+      <div className="eyebrow"><span className="eyebrow-line"/> WEB APPLICATION TESTING <span className="eyebrow-tag">{tool.toUpperCase()} ADAPTER</span></div>
+      <h1 className="page-title">{details.title} <em>{details.subtitle}</em></h1>
+      <p className="hero-copy">{details.description}</p>
+      <div className="config-grid">
+        <div className="config-card">
+          <div className="config-title"><Globe2 size={16}/> WEB TARGET</div>
+          <label>HTTP(S) URL</label>
+          <input className="field" value={target} onChange={e=>setTarget(e.target.value)} placeholder="https://app.example.com"/>
+          <div className="scope-warning"><Shield size={15}/><span>Only test applications you own or are explicitly authorised to assess. This adapter uses fixed arguments, no shell execution, and a bounded profile.</span></div>
+          <div className="web-profile-note"><b>ACTIVE PROFILE</b><span>{details.note}</span>{tool!=="nikto"&&<small>Wordlist: NetScope bundled web-small.txt (44 common paths).</small>}</div>
+          <button className="primary-button" onClick={()=>void requestPreview()}><TerminalSquare size={16}/> GENERATE COMMAND PREVIEW</button>
+          {previewError&&<div className="error-message">{previewError}</div>}
+        </div>
+        <div className="preview-card">
+          <div className="config-title"><TerminalSquare size={16}/> COMMAND PREVIEW <span className="preview-mode">NO EXECUTION</span></div>
+          {preview?<><p className="preview-caption">Review the exact argument vector generated by the Rust backend.</p><pre className="command-block"><span className="prompt">$ </span>{preview.display}</pre>
+            <div className="preview-actions"><button className="secondary-button" onClick={()=>void copyCommand()}><Copy size={14}/>{copied?"COPIED":"COPY COMMAND"}</button><button className="secondary-button" onClick={()=>{setPreview(null);setConfirmed(false)}}>RESET</button></div>
+            <label className="confirm-check"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/><span>I confirm this application is within my authorised testing scope.</span></label>
+            <button className="execute-button" disabled={!confirmed||scanBusy} onClick={()=>void executeScan()}><Play size={15}/>{scanBusy?"STARTING…":"CONFIRM & EXECUTE"}</button>
+          </>:<div className="empty-preview"><Globe2 size={30}/><b>Awaiting web target</b><span>Enter an HTTP(S) URL and generate a preview. Nothing executes until you confirm.</span></div>}
+        </div>
+      </div>
+    </section>;
+  };
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand"><div className="brand-mark"><Crosshair size={22} strokeWidth={1.8}/></div><div><div className="brand-name">NET<span>SCOPE</span></div><div className="brand-sub">SECURITY OPERATIONS</div></div></div>
         <div className="workspace"><div className="workspace-icon"><Layers3 size={16}/></div><div><b>Local workspace</b><small>Standalone environment</small></div><ChevronDown size={14} className="muted"/></div>
         <div className="nav-caption">WORKSPACE</div>
-        <nav>{navItems.map(({label, icon: Icon}) => <button key={label} className={active === label ? "nav-item active" : "nav-item"} onClick={() => setActive(label)}><Icon size={17}/><span>{label}</span>{label === "Overview" && <i/>}</button>)}</nav>
+        <nav>{navItems.map(({label, icon: Icon}) => <button key={label} className={active === label ? "nav-item active" : "nav-item"} onClick={() => setActive(label === "Web testing" ? "FFUF" : label)}><Icon size={17}/><span>{label}</span>{label === "Overview" && <i/>}</button>)}</nav>
         <div className="sidebar-bottom"><div className="scope-card"><div className="scope-head"><Shield size={15}/><span>ENGAGEMENT SCOPE</span><span className="scope-dot"/></div><p>Operator-confirmed targets</p><small>Only scan systems you own or are authorised to test.</small></div><div className="profile"><div className="avatar">SD</div><div><b>Operator</b><small>Local administrator</small></div><span className="online-dot"/></div></div>
       </aside>
       <main className="main">
@@ -365,6 +402,10 @@ export default function App() {
               <div className="recon-next"><b>Next: Active assessment</b><span>Use the resolved hostname as the starting target for MTR, RustScan or Nmap after confirming your engagement scope.</span><button className="secondary-button" onClick={()=>{setTarget(reconData.hostname);setActive("Network")}}>OPEN RUSTSCAN WORKSPACE <ArrowUpRight size={14}/></button></div>
             </>}
           </section>}
+          {active === "FFUF" && renderWebWorkspace("ffuf")}
+          {active === "Feroxbuster" && renderWebWorkspace("feroxbuster")}
+          {active === "Gobuster" && renderWebWorkspace("gobuster")}
+          {active === "Nikto" && renderWebWorkspace("nikto")}
           {active === "MTR" && <section className="workbench">
             <div className="eyebrow"><span className="eyebrow-line"/> NETWORK DIAGNOSTICS <span className="eyebrow-tag">MTR ADAPTER</span></div>
             <h1 className="page-title">Route <em>analysis</em></h1>
@@ -382,7 +423,7 @@ export default function App() {
             {scan.hosts.length>0 && <div className="parsed-results"><div className="config-title">PARSED HOST & SERVICE RESULTS</div>{scan.hosts.map((host,index)=><div className="parsed-host" key={host.addresses.join("-")+index}><div className="parsed-host-head"><b>{host.hostname??host.addresses.join(", ")??"Unknown host"}</b><span>{host.status??"unknown"}{host.os_guess?" · "+host.os_guess:""}</span></div>{host.ports.length>0?<div className="parsed-ports">{host.ports.map(port=><div className="parsed-port" key={port.protocol+port.port}><b>{port.port}/{port.protocol}</b><span className={port.state==="open"?"port-open":"port-closed"}>{port.state}</span><span>{[port.service,port.product,port.version].filter(Boolean).join(" ")||"Unknown service"}</span></div>)}</div>:<small className="parsed-empty">No port records returned for this host.</small>}</div>)}</div>}
             {scan.discovered_ports.length>0 && <div className="parsed-results"><div className="config-title">RUSTSCAN · DISCOVERED TCP PORTS ({scan.discovered_ports.length})</div><div className="parsed-ports">{scan.discovered_ports.map(port=><div className="parsed-port" key={port}><b>{port}/tcp</b><span className="port-open">open</span><span>TCP listener discovered</span></div>)}</div></div>}
           </>:<div className="empty-preview"><TerminalSquare size={30}/><b>No scan session yet</b><span>Open a scanner workspace, configure a target and confirm execution to start a scan.</span><button className="secondary-button" onClick={()=>setActive("Reconnaissance")}>OPEN NMAP WORKSPACE</button></div>}</div></section>}
-          {![ "Overview","Engagement","Unified Recon","Reconnaissance","Network","MTR","Terminal" ].includes(active) && <section className="workbench"><div className="eyebrow"><span className="eyebrow-line"/> WORKSPACE MODULE</div><h1 className="page-title">{active}</h1><p className="hero-copy">This scanner workspace is queued for a later integration milestone. Its binary is detected in your local inventory.</p><button className="secondary-button" onClick={()=>setActive("Overview")}>BACK TO OVERVIEW</button></section>}
+          {![ "Overview","Engagement","Unified Recon","Reconnaissance","Network","MTR","Terminal","FFUF","Feroxbuster","Gobuster","Nikto" ].includes(active) && <section className="workbench"><div className="eyebrow"><span className="eyebrow-line"/> WORKSPACE MODULE</div><h1 className="page-title">{active}</h1><p className="hero-copy">This scanner workspace is queued for a later integration milestone. Its binary is detected in your local inventory.</p><button className="secondary-button" onClick={()=>setActive("Overview")}>BACK TO OVERVIEW</button></section>}
           <section className="bottom-grid"><div className="bottom-card"><div className="bottom-title"><div><Zap size={16}/><b>QUICK ACCESS</b></div><span>PHASE 04</span></div><div className="quick-actions"><button onClick={()=>setActive("Engagement")}><Workflow size={17}/><span><b>New engagement</b><small>One target · unified result graph</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Reconnaissance")}><Radar size={17}/><span><b>Nmap workspace</b><small>Service discovery workflows</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Network")}><Network size={17}/><span><b>RustScan workspace</b><small>Fast TCP port discovery</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("MTR")}><Route size={17}/><span><b>MTR diagnostics</b><small>Route, latency and packet loss</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Unified Recon")}><SearchCode size={17}/><span><b>Unified Recon</b><small>DNS and WHOIS intelligence</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Terminal")}><TerminalSquare size={17}/><span><b>Command centre</b><small>Inspect process output</small></span><ArrowUpRight size={15}/></button></div></div><div className="bottom-card backend-card"><div className="bottom-title"><div><Wifi size={16}/><b>BACKEND TELEMETRY</b></div><span>{health?"LIVE":"OFFLINE"}</span></div><div className="telemetry-row"><span>Service</span><b>{health?.service??"netscope-backend"}</b></div><div className="telemetry-row"><span>Version</span><b>{health?.version??"—"}</b></div><div className="telemetry-row"><span>Process uptime</span><b>{uptime}</b></div><div className="telemetry-row"><span>Transport</span><b>HTTP · 127.0.0.1:8787</b></div></div></section>
           <footer><span>NETSCOPE <b>0.3.0</b> · LOCAL-FIRST SECURITY TOOLING</span><span><span className="footer-dot"/> ALL SYSTEMS MONITORED LOCALLY</span></footer>
         </div>

@@ -1,0 +1,5 @@
+
+.web-profile-note{display:flex;flex-direction:column;gap:7px;margin:16px 0;padding:12px;border:1px solid #2b4030;border-radius:5px;background:#0b130d}
+.web-profile-note>b{font:8px var(--mono);letter-spacing:1px;color:#9ed68f}
+.web-profile-note>span{font:10px/1.5 var(--mono);color:#c0d2c2}
+.web-profile-note>small{font:9px 'DM Sans',sans-serif;color:#718477}
