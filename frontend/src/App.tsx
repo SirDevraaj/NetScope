@@ -32,6 +32,86 @@ const toolDescriptions: Record<string, string> = {
   nikto: "Web server security assessment",
 };
 
+
+type GraphNode = {id:string;kind:string;label:string};
+type GraphEdge = {from:string;to:string;label:string};
+
+function EngagementGraph({nodes,edges}:{nodes:GraphNode[];edges:GraphEdge[]}) {
+  const [hovered,setHovered] = useState<string|null>(null);
+  const [pinned,setPinned] = useState<string[]>([]);
+  const positions = useMemo(() => {
+    const lanes:Record<string,{x:number;color:string;fill:string}> = {
+      DOMAIN:{x:700,color:"#9de477",fill:"#1b3020"},
+      "IP ADDRESS":{x:170,color:"#75cddd",fill:"#12242a"},
+      TECHNOLOGY:{x:430,color:"#75cddd",fill:"#12242a"},
+      "TCP PORT":{x:700,color:"#dfc17a",fill:"#282112"},
+      SERVICE:{x:970,color:"#b4a6ec",fill:"#1e1a30"},
+      "NUCLEI FINDING":{x:1230,color:"#e69a82",fill:"#2b1916"},
+    };
+    const counters:Record<string,number>={};
+    const result:Record<string,{x:number;y:number;color:string;fill:string}>={};
+    for(const node of nodes) {
+      const lane=lanes[node.kind]??{x:700,color:"#9de477",fill:"#1b3020"};
+      const row=counters[node.kind]??0;
+      counters[node.kind]=row+1;
+      result[node.id]={x:lane.x,y:node.kind==="DOMAIN"?65:170+row*105,color:lane.color,fill:lane.fill};
+    }
+    return result;
+  },[nodes]);
+  const connected = useMemo(() => {
+    const active=new Set<string>([...(hovered?[hovered]:[]),...pinned]);
+    const related=new Set<string>();
+    for(const edge of edges) if(active.has(edge.from)||active.has(edge.to)) {
+      related.add(edge.from); related.add(edge.to);
+    }
+    return related;
+  },[edges,hovered,pinned]);
+  const selected = pinned.length ? nodes.find(n=>n.id===pinned[pinned.length-1]) : hovered?nodes.find(n=>n.id===hovered):null;
+  const selectedLinks = selected ? edges.filter(e=>e.from===selected.id||e.to===selected.id) : [];
+  const maxY=Math.max(520,...Object.values(positions).map(p=>p.y+100));
+  const width=1420;
+  const togglePin=(id:string)=>setPinned(current=>current.includes(id)?current.filter(v=>v!==id):[...current,id]);
+  return <div className="interactive-graph-shell">
+    <div className="graph-toolbar"><span><i className="graph-live-dot"/> LIVE ENTITY TOPOLOGY</span><span>{nodes.length} NODES · {edges.length} LINKS</span><button onClick={()=>{setPinned([]);setHovered(null)}} disabled={!pinned.length}>CLEAR PINS</button></div>
+    <div className="graph-viewport">
+      <svg className="interactive-graph" viewBox={`0 0 ${width} ${maxY}`} role="img" aria-label="Interactive cross-tool entity relationship graph">
+        <defs><pattern id="graph-grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M 28 0 L 0 0 0 28" fill="none" stroke="#26372b" strokeWidth=".55" opacity=".55"/></pattern></defs>
+        <rect width={width} height={maxY} fill="url(#graph-grid)"/>
+        {edges.map((edge,index)=>{
+          const a=positions[edge.from],b=positions[edge.to]; if(!a||!b)return null;
+          const active=connected.has(edge.from)&&connected.has(edge.to);
+          const d=`M ${a.x} ${a.y+28} C ${a.x} ${(a.y+b.y)/2}, ${b.x} ${(a.y+b.y)/2}, ${b.x} ${b.y-28}`;
+          return <g key={index} className={active?"graph-link active":"graph-link"}>
+            <path d={d}/>
+            {active&&<text x={(a.x+b.x)/2} y={(a.y+b.y)/2-5} textAnchor="middle">{edge.label}</text>}
+          </g>;
+        })}
+        {nodes.map(node=>{
+          const pos=positions[node.id]; if(!pos)return null;
+          const isActive=connected.has(node.id)||hovered===node.id||pinned.includes(node.id);
+          const dim=(hovered||pinned.length>0)&&!isActive;
+          return <g key={node.id} transform={`translate(${pos.x-91},${pos.y-29})`}
+            className={`graph-node-svg ${isActive?"revealed":""} ${pinned.includes(node.id)?"pinned":""} ${dim?"dimmed":""}`}
+            onMouseEnter={()=>setHovered(node.id)} onMouseLeave={()=>setHovered(null)}
+            onClick={()=>togglePin(node.id)} role="button" tabIndex={0}
+            onKeyDown={e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();togglePin(node.id)}}}>
+            <title>{node.kind}: {node.label} · {edges.filter(edge=>edge.from===node.id||edge.to===node.id).length} relationships. Click to pin.</title>
+            <rect width="182" height="58" rx="7" fill={pos.fill} stroke={pinned.includes(node.id)?"#e8f7d7":pos.color} strokeWidth={pinned.includes(node.id)?2:1.1}/>
+            <circle cx="13" cy="15" r="3.2" fill={pos.color}/>
+            <text className="graph-node-kind" x="23" y="18">{node.kind}</text>
+            <text className="graph-node-label" x="12" y="40">{node.label.length>25?node.label.slice(0,23)+"…":node.label}</text>
+            {pinned.includes(node.id)&&<text className="graph-pin-label" x="170" y="15" textAnchor="end">PINNED</text>}
+          </g>;
+        })}
+      </svg>
+    </div>
+    <div className="graph-inspector">
+      {selected?<><div className="graph-inspector-heading"><span>SELECTED ENTITY</span><b>{pinned.includes(selected.id)?"PINNED OPEN":"HOVER PREVIEW"}</b></div><div className="graph-inspector-main"><div><small>{selected.kind}</small><strong>{selected.label}</strong></div><button onClick={()=>togglePin(selected.id)}>{pinned.includes(selected.id)?"UNPIN ENTITY":"PIN ENTITY"}</button></div><div className="graph-inspector-links">{selectedLinks.length?selectedLinks.map((edge,i)=><div key={i}><span>{nodes.find(n=>n.id===(edge.from===selected.id?edge.to:edge.from))?.label??"Related entity"}</span><i>{edge.label}</i></div>):<small>No linked evidence recorded for this entity yet.</small>}</div></>:<div className="graph-inspector-empty">HOVER OVER A NODE TO REVEAL ITS CONNECTIONS · CLICK TO KEEP IT OPEN</div>}
+    </div>
+    <div className="graph-legend"><span><i className="legend-domain"/> Domain / lookup</span><span><i className="legend-ip"/> Web / technology</span><span><i className="legend-service"/> Ports / services</span><span><i className="legend-vuln"/> Findings</span><span>· · · · Active relationship</span></div>
+  </div>;
+}
+
 export default function App() {
   const [health, setHealth] = useState<Health | null>(null);
   const [inventory, setInventory] = useState<ToolResponse | null>(null);
@@ -338,34 +418,7 @@ export default function App() {
               </div>
               <div className="engagement-graph">
                 <div className="config-title"><Network size={16}/> CROSS-TOOL FINDINGS MAP <span className="preview-mode">{graphNodes.length} ENTITIES</span></div>
-                {graphNodes.length===0?<div className="empty-preview"><Network size={28}/><b>No evidence yet</b><span>Each team will populate its own column. Shared entities are connected in the common findings layer below.</span></div>:<div className="relationship-map">
-                  <svg className="relationship-wires" aria-hidden="true">
-                    {graphEdges.map((edge,index)=>{
-                      const source=graphNodes.find(node=>node.id===edge.from);
-                      const targetNode=graphNodes.find(node=>node.id===edge.to);
-                      if(!source||!targetNode)return null;
-                      const sourceTeam=source.kind==="DOMAIN"||source.kind==="IP ADDRESS"?"lookup":source.kind==="TECHNOLOGY"?"web":source.kind==="TCP PORT"?"network":source.kind==="SERVICE"?"service":"vuln";
-                      const targetTeam=targetNode.kind==="IP ADDRESS"?"lookup":targetNode.kind==="TECHNOLOGY"?"web":targetNode.kind==="TCP PORT"?"network":targetNode.kind==="SERVICE"?"service":"vuln";
-                      return <line key={index} className={sourceTeam===targetTeam?"wire-solid":"wire-dotted"} x1={sourceTeam==="lookup"?"50%":sourceTeam==="web"?"30%":sourceTeam==="network"?"50%":sourceTeam==="service"?"70%":"90%"} y1={source.kind==="DOMAIN"?"16%":"34%"} x2={targetTeam==="lookup"?"50%":targetTeam==="web"?"30%":targetTeam==="network"?"50%":targetTeam==="service"?"70%":"90%"} y2="76%"/>;
-                    })}
-                  </svg>
-                  <div className="team-columns">
-                    {([
-                      {key:"lookup",title:"LOOKUP TEAM",tools:"DNS · WHOIS",kinds:["DOMAIN","IP ADDRESS"]},
-                      {key:"web",title:"WEB TEAM",tools:"WHATWEB",kinds:["TECHNOLOGY"]},
-                      {key:"network",title:"NETWORK TEAM",tools:"RUSTSCAN",kinds:["TCP PORT"]},
-                      {key:"service",title:"SERVICE TEAM",tools:"NMAP",kinds:["SERVICE"]},
-                      {key:"vuln",title:"VULN TEAM",tools:"NUCLEI",kinds:["NUCLEI FINDING"]}
-                    ] as const).map(team=>{
-                      const items=graphNodes.filter(node=>(team.kinds as readonly string[]).includes(node.kind));
-                      return <div className="team-column" key={team.key}><div className="team-column-head"><b>{team.title}</b><small>{team.tools}</small><span>{items.length}</span></div><div className="team-column-body">{items.length?items.map(node=><div className={"map-entity "+team.key} key={node.id}><small>{node.kind}</small><b title={node.label}>{node.label}</b></div>):<div className="team-empty">Awaiting evidence</div>}</div></div>;
-                    })}
-                  </div>
-                  <div className="common-findings"><div className="common-findings-head"><span>COMMON FINDINGS / CORRELATED ENTITIES</span><small>DOTTED CONNECTIONS = SHARED EVIDENCE</small></div>
-                    <div className="common-findings-body">{graphEdges.length?graphEdges.map((edge,index)=><div className="common-relation" key={index}><span>{graphNodes.find(node=>node.id===edge.from)?.label??edge.from}</span><i>······</i><b>{edge.label}</b><i>······</i><span>{graphNodes.find(node=>node.id===edge.to)?.label??edge.to}</span></div>):<small>No cross-tool relationships have been established yet.</small>}</div>
-                  </div>
-                </div>}
-                <div className="graph-legend"><span><i className="legend-domain"/> Lookup</span><span><i className="legend-ip"/> Web / Network</span><span><i className="legend-service"/> Services / Findings</span></div>
+                {graphNodes.length===0?<div className="empty-preview"><Network size={28}/><b>No evidence yet</b><span>Run an engagement to build a linked entity graph. Hover to reveal relationships; click to pin an entity open.</span></div>:<EngagementGraph nodes={graphNodes} edges={graphEdges}/>}
               </div>
             </div>
           </section>}
