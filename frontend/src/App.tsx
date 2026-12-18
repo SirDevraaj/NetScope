@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
+import "./unified-recon.css";
 import {
   Activity, ArrowUpRight, Bell, Boxes, Check, ChevronDown, CircleDot,
   Crosshair, Gauge, Globe2, Layers3, Network, Radar, RefreshCw, Search,
-  Shield, ShieldCheck, TerminalSquare, Wifi, Zap, Play, Copy,
+  Shield, ShieldCheck, TerminalSquare, Wifi, Zap, Play, Copy, Route, SearchCode,
 } from "lucide-react";
 
 type Health = { status: string; service: string; version: string; uptime_seconds: number };
@@ -10,14 +11,17 @@ type Tool = { id: string; name: string; binary: string; category: string; instal
 type ToolResponse = { tools: Tool[]; installed: number; total: number };
 type NmapConfig = { target: string; ports?: string; profile: "quick" | "standard" | "service"; os_detection: boolean; timing: number };
 type RustScanConfig = { target: string; ports?: string; batch_size: number; timeout_ms: number; tries: number };
+type MtrConfig = { target: string; cycles: number; interval_seconds: number };
+type ReconResult = { input_url: string; hostname: string; records: { record_type: string; answers: string[] }[]; whois: string; warnings: string[] };
 type Preview = { executable: string; args: string[]; display: string };
 type PortFinding = { port: number; protocol: string; state: string; service: string | null; product: string | null; version: string | null };
 type HostFinding = { status: string | null; addresses: string[]; hostname: string | null; os_guess: string | null; ports: PortFinding[] };
 type Scan = { id: string; tool: string; target: string; command: Preview; status: string; output: string[]; started_at: number; finished_at: number | null; exit_code: number | null; error: string | null; raw_xml: string | null; hosts: HostFinding[]; discovered_ports: number[] };
 
 const navItems = [
-  { label: "Overview", icon: Gauge }, { label: "Reconnaissance", icon: Radar },
-  { label: "Network", icon: Network }, { label: "Web testing", icon: Globe2 },
+  { label: "Overview", icon: Gauge }, { label: "Unified Recon", icon: SearchCode },
+  { label: "Reconnaissance", icon: Radar }, { label: "Network", icon: Network },
+  { label: "MTR", icon: Route }, { label: "Web testing", icon: Globe2 },
   { label: "Vulnerabilities", icon: ShieldCheck }, { label: "Terminal", icon: TerminalSquare },
 ];
 const toolDescriptions: Record<string, string> = {
@@ -43,13 +47,19 @@ export default function App() {
   const [batchSize, setBatchSize] = useState(512);
   const [timeoutMs, setTimeoutMs] = useState(1200);
   const [tries, setTries] = useState(1);
+  const [mtrCycles, setMtrCycles] = useState(5);
+  const [mtrInterval, setMtrInterval] = useState(1);
+  const [reconUrl, setReconUrl] = useState("https://example.com");
+  const [reconData, setReconData] = useState<ReconResult | null>(null);
+  const [reconBusy, setReconBusy] = useState(false);
+  const [reconError, setReconError] = useState("");
   const [preview, setPreview] = useState<Preview | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [scan, setScan] = useState<Scan | null>(null);
   const [scanBusy, setScanBusy] = useState(false);
   const [confirmed, setConfirmed] = useState(false);
   const [copied, setCopied] = useState(false);
-  const scannerTool = active === "Network" ? "rustscan" : "nmap";
+  const scannerTool = active === "Network" ? "rustscan" : active === "MTR" ? "mtr" : "nmap";
 
   async function refresh() {
     try {
@@ -92,9 +102,9 @@ export default function App() {
   const uptime = health ? new Date(health.uptime_seconds * 1000).toISOString().slice(11, 19) : "—";
 
   function configFor(tool: string) {
-    return tool === "rustscan"
-      ? ({ target, ...(ports.trim() ? { ports: ports.trim() } : {}), batch_size: batchSize, timeout_ms: timeoutMs, tries } satisfies RustScanConfig)
-      : ({ target, ...(ports.trim() ? { ports: ports.trim() } : {}), profile, os_detection: osDetection, timing } satisfies NmapConfig);
+    if (tool === "rustscan") return ({ target, ...(ports.trim() ? { ports: ports.trim() } : {}), batch_size: batchSize, timeout_ms: timeoutMs, tries } satisfies RustScanConfig);
+    if (tool === "mtr") return ({ target, cycles: mtrCycles, interval_seconds: mtrInterval } satisfies MtrConfig);
+    return ({ target, ...(ports.trim() ? { ports: ports.trim() } : {}), profile, os_detection: osDetection, timing } satisfies NmapConfig);
   }
 
   async function requestPreview() {
@@ -133,8 +143,19 @@ export default function App() {
     setCopied(true); window.setTimeout(() => setCopied(false), 1400);
   }
 
+  async function runUnifiedRecon() {
+    setReconBusy(true); setReconError(""); setReconData(null);
+    try {
+      const response = await fetch("/api/recon/resolve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: reconUrl }) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? "Reconnaissance lookup failed");
+      setReconData(data as ReconResult);
+    } catch (e) { setReconError(e instanceof Error ? e.message : "Reconnaissance lookup failed"); }
+    finally { setReconBusy(false); }
+  }
+
   function openScanner(tool: string) {
-    setActive(tool === "nmap" ? "Reconnaissance" : tool === "rustscan" ? "Network" : "Overview");
+    setActive(tool === "nmap" ? "Reconnaissance" : tool === "rustscan" ? "Network" : tool === "mtr" ? "MTR" : "Overview");
     setTarget("scanme.nmap.org"); setPorts(""); setPreview(null); setPreviewError(""); setConfirmed(false);
   }
 
@@ -195,14 +216,37 @@ export default function App() {
             <section className="section-heading"><div><div className="section-kicker">INTEGRATION LAYER</div><h2>Scanner inventory</h2><p>Local binaries detected by the Rust backend.</p></div><div className="inventory-count"><span className="count-dot"/>{installed} OF {inventory?.total??9} AVAILABLE</div></section>
             <section className="tool-panel"><div className="tool-toolbar"><div className="tool-tabs"><button className="selected">ALL TOOLS <span>{inventory?.total??9}</span></button><button>INSTALLED <span>{installed}</span></button></div><div className="search-box"><Search size={15}/><input value={query} onChange={e=>setQuery(e.target.value)} placeholder="Filter integrations..."/><kbd>/</kbd></div></div><div className="tool-grid">{filtered.map(tool=><button className="tool-row" key={tool.id} onClick={()=>openScanner(tool.id)}><div className={"tool-icon "+tool.category.toLowerCase()}>{tool.id==="mtr"?<Network size={18}/>:tool.id==="nmap"||tool.id==="rustscan"?<Radar size={18}/>:tool.id==="nuclei"?<ShieldCheck size={18}/>:<TerminalSquare size={18}/>}</div><div className="tool-info"><b>{tool.name}</b><small>{toolDescriptions[tool.id]??tool.category}</small></div><div className="tool-category">{tool.category}</div><div className={tool.installed?"tool-status installed":"tool-status missing"}><span/>{tool.installed?"DETECTED":"NOT FOUND"}</div><span className="tool-action"><ArrowUpRight size={15}/></span></button>)}</div><div className="panel-footer"><span><CircleDot size={12}/> INVENTORY REFRESHES EVERY 10 SECONDS</span><span>LOCAL TOOL DETECTION</span></div></section>
           </>}
+          {active === "Unified Recon" && <section className="workbench">
+            <div className="eyebrow"><span className="eyebrow-line"/> ENGAGEMENT INTELLIGENCE <span className="eyebrow-tag">PASSIVE LOOKUPS</span></div>
+            <h1 className="page-title">Unified <em>recon</em></h1>
+            <p className="hero-copy">Start with one URL. NetScope extracts the hostname, queries DNS records and retrieves WHOIS registration data into one intelligence view.</p>
+            <div className="recon-intake"><div className="config-title"><Globe2 size={16}/> TARGET INTAKE</div><div className="recon-input-row"><input className="field" value={reconUrl} onChange={e=>setReconUrl(e.target.value)} onKeyDown={e=>{if(e.key==="Enter")void runUnifiedRecon()}} placeholder="https://example.com"/><button className="primary-button" disabled={reconBusy} onClick={()=>void runUnifiedRecon()}><SearchCode size={15}/>{reconBusy?"RESOLVING…":"RESOLVE TARGET"}</button></div><small className="recon-note">Passive DNS and registration queries only. This stage does not launch port scans or web probes.</small>{reconError&&<div className="error-message">{reconError}</div>}</div>
+            {reconData && <><div className="recon-target-card"><div><span className="section-kicker">NORMALISED TARGET</span><h2>{reconData.hostname}</h2><small>{reconData.input_url}</small></div><span className="neutral-chip">DNS LOOKUP COMPLETE</span></div>
+              <div className="dns-grid">{reconData.records.map(record=><div className="dns-card" key={record.record_type}><div className="dns-type">{record.record_type} RECORDS</div>{record.answers.length?record.answers.map((answer,index)=><pre key={index}>{answer}</pre>):<small className="parsed-empty">No answer returned</small>}</div>)}</div>
+              <div className="config-card whois-card"><div className="config-title"><Globe2 size={16}/> WHOIS REGISTRATION DATA</div><pre className="whois-output">{reconData.whois||"No WHOIS data returned."}</pre></div>
+              {reconData.warnings.length>0&&<div className="scope-warning"><Shield size={15}/><span>{reconData.warnings.join(" ")}</span></div>}
+              <div className="recon-next"><b>Next: Active assessment</b><span>Use the resolved hostname as the starting target for MTR, RustScan or Nmap after confirming your engagement scope.</span><button className="secondary-button" onClick={()=>{setTarget(reconData.hostname);setActive("Network")}}>OPEN RUSTSCAN WORKSPACE <ArrowUpRight size={14}/></button></div>
+            </>}
+          </section>}
+          {active === "MTR" && <section className="workbench">
+            <div className="eyebrow"><span className="eyebrow-line"/> NETWORK DIAGNOSTICS <span className="eyebrow-tag">MTR ADAPTER</span></div>
+            <h1 className="page-title">Route <em>analysis</em></h1>
+            <p className="hero-copy">Measure hop-by-hop latency, packet loss and route stability with MTR's report mode.</p>
+            <div className="config-grid"><div className="config-card"><div className="config-title"><Route size={16}/> ROUTE CONFIGURATION</div>
+              <label>Target hostname / IP</label><input className="field" value={target} onChange={e=>setTarget(e.target.value)} placeholder="example.com"/>
+              <div className="field-row"><div><label>Report cycles</label><select className="field" value={mtrCycles} onChange={e=>setMtrCycles(Number(e.target.value))}>{[3,5,10,15,20].map(n=><option key={n} value={n}>{n} cycles</option>)}</select></div><div><label>Interval</label><select className="field" value={mtrInterval} onChange={e=>setMtrInterval(Number(e.target.value))}><option value={1}>1 second</option><option value={2}>2 seconds</option><option value={5}>5 seconds</option><option value={10}>10 seconds</option></select></div></div>
+              <div className="scope-warning"><Shield size={15}/><span>MTR sends network probes to the selected target. Run only against systems and networks within your authorised scope.</span></div>
+              <button className="primary-button" onClick={()=>void requestPreview()}><TerminalSquare size={16}/> GENERATE COMMAND PREVIEW</button>{previewError&&<div className="error-message">{previewError}</div>}
+            </div><div className="preview-card"><div className="config-title"><TerminalSquare size={16}/> COMMAND PREVIEW <span className="preview-mode">NO EXECUTION</span></div>{preview?<><pre className="command-block"><span className="prompt">$ </span>{preview.display}</pre><div className="preview-actions"><button className="secondary-button" onClick={()=>void copyCommand()}><Copy size={14}/>{copied?"COPIED":"COPY COMMAND"}</button></div><label className="confirm-check"><input type="checkbox" checked={confirmed} onChange={e=>setConfirmed(e.target.checked)}/><span>I confirm this target is within my authorised testing scope.</span></label><button className="execute-button" disabled={!confirmed||scanBusy} onClick={()=>void executeScan()}><Play size={15}/>{scanBusy?"STARTING…":"CONFIRM & EXECUTE MTR"}</button></>:<div className="empty-preview"><Route size={30}/><b>Awaiting route configuration</b><span>Configure the target and report settings to preview the MTR command.</span></div>}</div></div>
+          </section>}
           {active==="Reconnaissance" && renderScannerWorkspace("nmap")}
           {active==="Network" && renderScannerWorkspace("rustscan")}
           {active==="Terminal" && <section className="workbench"><div className="eyebrow"><span className="eyebrow-line"/> EXECUTION MONITOR</div><h1 className="page-title">Live <em>terminal</em></h1><p className="hero-copy">Output from supervised scanner processes. This panel refreshes automatically while scans run.</p><div className="terminal-card"><div className="terminal-head"><span/><span/><span/><b>{scan?`${scan.tool.toUpperCase()} · ${scan.command.display}`:"NETSCOPE :: NO ACTIVE SESSION"}</b><i>{scan?.status??"IDLE"}</i></div>{scan?<><div className="scan-summary"><span>SCAN ID <b>{scan.id}</b></span><span>TOOL <b>{scan.tool.toUpperCase()}</b></span><span>TARGET <b>{scan.target}</b></span><span>STATUS <b>{scan.status.toUpperCase()}</b></span></div><pre className="terminal-output">{scan.output.join("\n")||(scan.status==="running"?"Process started. Waiting for output…":"No output captured.")}{scan.error?"\nERROR: "+scan.error:""}</pre>
             {scan.hosts.length>0 && <div className="parsed-results"><div className="config-title">PARSED HOST & SERVICE RESULTS</div>{scan.hosts.map((host,index)=><div className="parsed-host" key={host.addresses.join("-")+index}><div className="parsed-host-head"><b>{host.hostname??host.addresses.join(", ")??"Unknown host"}</b><span>{host.status??"unknown"}{host.os_guess?" · "+host.os_guess:""}</span></div>{host.ports.length>0?<div className="parsed-ports">{host.ports.map(port=><div className="parsed-port" key={port.protocol+port.port}><b>{port.port}/{port.protocol}</b><span className={port.state==="open"?"port-open":"port-closed"}>{port.state}</span><span>{[port.service,port.product,port.version].filter(Boolean).join(" ")||"Unknown service"}</span></div>)}</div>:<small className="parsed-empty">No port records returned for this host.</small>}</div>)}</div>}
             {scan.discovered_ports.length>0 && <div className="parsed-results"><div className="config-title">RUSTSCAN · DISCOVERED TCP PORTS ({scan.discovered_ports.length})</div><div className="parsed-ports">{scan.discovered_ports.map(port=><div className="parsed-port" key={port}><b>{port}/tcp</b><span className="port-open">open</span><span>TCP listener discovered</span></div>)}</div></div>}
           </>:<div className="empty-preview"><TerminalSquare size={30}/><b>No scan session yet</b><span>Open a scanner workspace, configure a target and confirm execution to start a scan.</span><button className="secondary-button" onClick={()=>setActive("Reconnaissance")}>OPEN NMAP WORKSPACE</button></div>}</div></section>}
-          {![ "Overview","Reconnaissance","Network","Terminal" ].includes(active) && <section className="workbench"><div className="eyebrow"><span className="eyebrow-line"/> WORKSPACE MODULE</div><h1 className="page-title">{active}</h1><p className="hero-copy">This scanner workspace is queued for a later integration milestone. Its binary is detected in your local inventory.</p><button className="secondary-button" onClick={()=>setActive("Overview")}>BACK TO OVERVIEW</button></section>}
-          <section className="bottom-grid"><div className="bottom-card"><div className="bottom-title"><div><Zap size={16}/><b>QUICK ACCESS</b></div><span>PHASE 04</span></div><div className="quick-actions"><button onClick={()=>setActive("Reconnaissance")}><Radar size={17}/><span><b>Nmap workspace</b><small>Service discovery workflows</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Network")}><Network size={17}/><span><b>RustScan workspace</b><small>Fast TCP port discovery</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Terminal")}><TerminalSquare size={17}/><span><b>Command centre</b><small>Inspect process output</small></span><ArrowUpRight size={15}/></button></div></div><div className="bottom-card backend-card"><div className="bottom-title"><div><Wifi size={16}/><b>BACKEND TELEMETRY</b></div><span>{health?"LIVE":"OFFLINE"}</span></div><div className="telemetry-row"><span>Service</span><b>{health?.service??"netscope-backend"}</b></div><div className="telemetry-row"><span>Version</span><b>{health?.version??"—"}</b></div><div className="telemetry-row"><span>Process uptime</span><b>{uptime}</b></div><div className="telemetry-row"><span>Transport</span><b>HTTP · 127.0.0.1:8787</b></div></div></section>
+          {![ "Overview","Unified Recon","Reconnaissance","Network","MTR","Terminal" ].includes(active) && <section className="workbench"><div className="eyebrow"><span className="eyebrow-line"/> WORKSPACE MODULE</div><h1 className="page-title">{active}</h1><p className="hero-copy">This scanner workspace is queued for a later integration milestone. Its binary is detected in your local inventory.</p><button className="secondary-button" onClick={()=>setActive("Overview")}>BACK TO OVERVIEW</button></section>}
+          <section className="bottom-grid"><div className="bottom-card"><div className="bottom-title"><div><Zap size={16}/><b>QUICK ACCESS</b></div><span>PHASE 04</span></div><div className="quick-actions"><button onClick={()=>setActive("Reconnaissance")}><Radar size={17}/><span><b>Nmap workspace</b><small>Service discovery workflows</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Network")}><Network size={17}/><span><b>RustScan workspace</b><small>Fast TCP port discovery</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("MTR")}><Route size={17}/><span><b>MTR diagnostics</b><small>Route, latency and packet loss</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Unified Recon")}><SearchCode size={17}/><span><b>Unified Recon</b><small>DNS and WHOIS intelligence</small></span><ArrowUpRight size={15}/></button><button onClick={()=>setActive("Terminal")}><TerminalSquare size={17}/><span><b>Command centre</b><small>Inspect process output</small></span><ArrowUpRight size={15}/></button></div></div><div className="bottom-card backend-card"><div className="bottom-title"><div><Wifi size={16}/><b>BACKEND TELEMETRY</b></div><span>{health?"LIVE":"OFFLINE"}</span></div><div className="telemetry-row"><span>Service</span><b>{health?.service??"netscope-backend"}</b></div><div className="telemetry-row"><span>Version</span><b>{health?.version??"—"}</b></div><div className="telemetry-row"><span>Process uptime</span><b>{uptime}</b></div><div className="telemetry-row"><span>Transport</span><b>HTTP · 127.0.0.1:8787</b></div></div></section>
           <footer><span>NETSCOPE <b>0.3.0</b> · LOCAL-FIRST SECURITY TOOLING</span><span><span className="footer-dot"/> ALL SYSTEMS MONITORED LOCALLY</span></footer>
         </div>
       </main>

@@ -88,6 +88,33 @@ struct RustScanConfig {
     tries: u8,
 }
 
+#[derive(Deserialize)]
+struct MtrConfig {
+    target: String,
+    cycles: u8,
+    interval_seconds: u8,
+}
+
+#[derive(Deserialize)]
+struct ReconRequest {
+    url: String,
+}
+
+#[derive(Serialize)]
+struct DnsRecordSet {
+    record_type: String,
+    answers: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ReconResult {
+    input_url: String,
+    hostname: String,
+    records: Vec<DnsRecordSet>,
+    whois: String,
+    warnings: Vec<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct CommandPreview {
     executable: String,
@@ -374,6 +401,177 @@ async fn rustscan_preview(
     build_rustscan(&request)
         .map(Json)
         .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))
+}
+
+fn build_mtr(config: &MtrConfig) -> Result<CommandPreview, String> {
+    let target = validate_target(&config.target)?;
+    if !(1..=20).contains(&config.cycles) {
+        return Err("MTR report cycles must be between 1 and 20.".into());
+    }
+    if !(1..=10).contains(&config.interval_seconds) {
+        return Err("MTR interval must be between 1 and 10 seconds.".into());
+    }
+    Ok(make_preview(
+        "mtr",
+        vec![
+            "--report".into(),
+            "--report-cycles".into(),
+            config.cycles.to_string(),
+            "--interval".into(),
+            config.interval_seconds.to_string(),
+            "--show-ips".into(),
+            "--no-dns".into(),
+            target,
+        ],
+    ))
+}
+
+async fn mtr_preview(
+    Json(request): Json<MtrConfig>,
+) -> Result<Json<CommandPreview>, (StatusCode, Json<ErrorBody>)> {
+    build_mtr(&request)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))
+}
+
+async fn execute_mtr(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ExecuteRequest<MtrConfig>>,
+) -> Result<Json<ScanRecord>, (StatusCode, Json<ErrorBody>)> {
+    if !request.confirmed {
+        return Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            Json(ErrorBody {
+                error: "Explicit operator confirmation is required.".into(),
+            }),
+        ));
+    }
+    let preview = build_mtr(&request.config)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
+    let binary = locate("mtr").ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: "MTR is not installed or not available in PATH.".into(),
+            }),
+        )
+    })?;
+    let id = reserve_scan(
+        &state,
+        "mtr",
+        &request.config.target,
+        &preview,
+        "MTR report started; route, latency and packet-loss output will be captured.",
+    )
+    .await?;
+    tokio::spawn(run_managed_process(
+        state.clone(),
+        id.clone(),
+        binary,
+        preview,
+        "plain",
+    ));
+    let scans = state.scans.lock().await;
+    Ok(Json(scans.get(&id).expect("scan reserved").clone()))
+}
+
+fn normalize_url_host(input: &str) -> Result<String, String> {
+    let value = input.trim();
+    if value.is_empty() || value.len() > 2048 || value.chars().any(char::is_whitespace) {
+        return Err("Enter a valid URL or hostname.".into());
+    }
+    if let Some((scheme, _)) = value.split_once("://") {
+        if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+            return Err("Only HTTP and HTTPS URLs, or bare hostnames, are accepted.".into());
+        }
+    }
+    let without_scheme = value
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(value);
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else if host_port.matches(':').count() == 1 {
+        host_port.split(':').next().unwrap_or("")
+    } else {
+        host_port
+    }
+    .trim_end_matches('.');
+    validate_target(host)
+}
+
+async fn recon_resolve(
+    Json(request): Json<ReconRequest>,
+) -> Result<Json<ReconResult>, (StatusCode, Json<ErrorBody>)> {
+    let hostname = normalize_url_host(&request.url)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
+    let mut records = Vec::new();
+    let mut warnings = Vec::new();
+    for record_type in ["A", "AAAA", "CNAME", "MX", "NS", "TXT", "SOA"] {
+        let result = tokio::process::Command::new("dig")
+            .args([
+                "+time=3",
+                "+tries=1",
+                "+noall",
+                "+answer",
+                &hostname,
+                record_type,
+            ])
+            .output()
+            .await;
+        match result {
+            Ok(output) if output.status.success() => {
+                let answers = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>();
+                records.push(DnsRecordSet {
+                    record_type: record_type.into(),
+                    answers,
+                });
+            }
+            Ok(_) => warnings.push(format!(
+                "dig query for {record_type} returned a non-zero status."
+            )),
+            Err(error) => warnings.push(format!("Unable to execute dig: {error}")),
+        }
+    }
+    let whois = match tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new("whois")
+            .arg(&hostname)
+            .output(),
+    )
+    .await
+    {
+        Ok(Ok(output)) => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .take(100)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Ok(Err(error)) => {
+            warnings.push(format!("WHOIS lookup unavailable: {error}"));
+            String::new()
+        }
+        Err(_) => {
+            warnings.push("WHOIS lookup timed out after 10 seconds.".into());
+            String::new()
+        }
+    };
+    Ok(Json(ReconResult {
+        input_url: request.url,
+        hostname,
+        records,
+        whois,
+        warnings,
+    }))
 }
 
 fn has_effective_capability(capability: u8) -> bool {
@@ -813,6 +1011,9 @@ async fn main() {
         .route("/api/nmap/execute", post(execute_nmap))
         .route("/api/rustscan/preview", post(rustscan_preview))
         .route("/api/rustscan/execute", post(execute_rustscan))
+        .route("/api/mtr/preview", post(mtr_preview))
+        .route("/api/mtr/execute", post(execute_mtr))
+        .route("/api/recon/resolve", post(recon_resolve))
         .route("/api/scans", get(list_scans))
         .with_state(state)
         .layer(cors)
@@ -968,6 +1169,41 @@ mod tests {
     #[test]
     fn rejects_malformed_nmap_xml() {
         assert!(parse_nmap_xml("<nmaprun><host>").is_err());
+    }
+
+    #[test]
+    fn builds_mtr_report_preview_with_bounded_options() {
+        let config = MtrConfig {
+            target: "127.0.0.1".into(),
+            cycles: 5,
+            interval_seconds: 1,
+        };
+        let preview = build_mtr(&config).unwrap();
+        assert_eq!(preview.executable, "mtr");
+        assert!(preview.args.contains(&"--report".into()));
+        assert!(preview.args.contains(&"--report-cycles".into()));
+        assert!(preview.args.contains(&"127.0.0.1".into()));
+        assert!(preview.args.contains(&"--no-dns".into()));
+    }
+
+    #[test]
+    fn rejects_invalid_mtr_limits() {
+        let config = MtrConfig {
+            target: "127.0.0.1".into(),
+            cycles: 0,
+            interval_seconds: 1,
+        };
+        assert!(build_mtr(&config).is_err());
+    }
+
+    #[test]
+    fn normalizes_url_to_hostname_and_rejects_unsupported_schemes() {
+        assert_eq!(
+            normalize_url_host("https://example.com:8443/path?q=1").unwrap(),
+            "example.com"
+        );
+        assert_eq!(normalize_url_host("example.com").unwrap(), "example.com");
+        assert!(normalize_url_host("javascript://example.com").is_err());
     }
 
     #[test]

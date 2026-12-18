@@ -1,31 +1,19 @@
 # NetScope
 
-NetScope is a local-first visual command centre for authorised security testing. Its workflow is UI configuration -> visible CLI preview -> explicit operator confirmation -> supervised tool execution -> structured findings.
+NetScope is a local-first visual command centre for authorised security testing. It combines passive domain intelligence with operator-confirmed network assessment workflows.
 
 ## Current implementation
 
-- React + TypeScript + Vite visual dashboard.
+- React + TypeScript + Vite dashboard with a dark green operations-console theme.
 - Rust + Axum + Tokio backend.
-- Local CLI scanner inventory.
-- Nmap configuration workspace with target, optional custom ports (Nmap defaults when blank), timing, scan profile and optional OS detection.
-- Rust-generated command preview using an executable path and argument vector.
-- Explicit confirmation required by the backend before execution.
-- Supervised Nmap process with natural completion (no fixed global scan deadline), output capture and a two-scan concurrency limit.
-- Nmap XML output capture and parsing into hosts, addresses, hostnames, OS guesses, ports, states and service metadata.
-- Persistent JSON scan history restored when the backend starts; raw XML is retained separately from terminal messages and parsed findings.
-- Scan registry and live terminal view (frontend polls scan status/output and renders parsed host/service results).
-- Target and optional port validation with Rust unit tests, including OS-detection argv coverage.
-- Existing Python Wi-Fi telemetry and its tests preserved as legacy/reference code.
-
-## Current scanner support
-
-Nmap is the first executable scanner adapter. Other installed tools are shown in inventory but are not yet executable through the UI.
-
-## Requirements
-
-- Rust stable toolchain and Cargo.
-- Node.js 22+ and npm.
-- Nmap for the first scanner workflow.
+- Local CLI inventory for Nmap, MTR, RustScan, ffuf, Feroxbuster, Gobuster, Nuclei, WhatWeb and Nikto.
+- Unified Recon accepts HTTP(S) URLs or hostnames, normalises the hostname, queries A/AAAA/CNAME/MX/NS/TXT/SOA DNS records with `dig`, and retrieves bounded WHOIS output.
+- Unified Recon is passive lookup only. It does not automatically launch active scanners.
+- Nmap workspace: validated target/ports, scan profiles, timing, optional OS detection, generated command preview, explicit confirmation, supervised process execution and XML parsing.
+- RustScan workspace: bounded batch size, timeout and retry settings, generated command preview, explicit confirmation and greppable port parsing. Automatic Nmap chaining is disabled.
+- MTR workspace: bounded report cycles and probe interval, generated command preview, explicit confirmation and captured hop/latency/packet-loss report.
+- Shared supervised process execution, two-scan concurrency limit and persistent JSON scan history.
+- Legacy Python Wi-Fi telemetry and tests preserved.
 
 ## Run locally
 
@@ -46,12 +34,18 @@ npm run dev
 
 Open http://127.0.0.1:5173
 
-Backend endpoints:
-- GET /api/health
-- GET /api/tools
-- POST /api/nmap/preview
-- POST /api/nmap/execute (requires `confirmed: true`)
-- GET /api/scans
+## Backend endpoints
+
+- GET `/api/health`
+- GET `/api/tools`
+- POST `/api/recon/resolve` — passive DNS + WHOIS lookup; JSON body: `{"url":"https://example.com"}`
+- POST `/api/nmap/preview`
+- POST `/api/nmap/execute` (requires `confirmed: true`)
+- POST `/api/rustscan/preview`
+- POST `/api/rustscan/execute` (requires `confirmed: true`)
+- POST `/api/mtr/preview`
+- POST `/api/mtr/execute` (requires `confirmed: true`)
+- GET `/api/scans`
 
 ## Validation
 
@@ -61,19 +55,20 @@ cd ../frontend && npm run build
 cd .. && .venv/bin/python -m unittest discover -s tests -v
 ```
 
-## Security design constraints
+## Security constraints
 
-- Scanner invocation uses a fixed executable path resolved from PATH plus separate arguments. No shell is used.
-- Target and optional custom ports are validated server-side; blank ports omit `-p` and use Nmap defaults.
-- Execution requires explicit operator confirmation.
-- Nmap OS detection performs a `CAP_NET_RAW` preflight (effective backend capability or Nmap file capability) and refuses execution with an actionable error when unavailable; the backend never invokes `sudo` or runs as root.
-- Concurrent scan count is bounded; scans are allowed to finish naturally and are not killed by a fixed application-level deadline.
-- Only scan targets you own or have explicit permission to test.
-- Raw output and parsed findings will remain separate as parsers are added.
+- Tool execution uses fixed executable paths and separate argument vectors; no shell interpolation.
+- Active scanner execution requires explicit operator confirmation.
+- Target input is validated server-side and command parameters are bounded.
+- No implicit privilege escalation; NetScope never invokes sudo or runs as root.
+- Concurrent scan count is bounded. Scans may finish naturally; no arbitrary global scan deadline is imposed.
+- WHOIS lookup has a 10-second application timeout; DNS queries use bounded resolver timeouts.
+- Only assess targets you own or have explicit permission to test.
 
 ## Planned next
 
-- Cancellation and durable scan history.
-- Parsed Nmap results and host/port visualisation.
-- Adapters for MTR, RustScan, WhatWeb, ffuf, Feroxbuster, Gobuster, Nuclei and Nikto.
-- WebSocket event streaming after the polling workflow is stable.
+- Engagement-level target scope and asset inventory.
+- Dependency-aware scanner orchestration with per-tool approvals.
+- Normalised findings, host/service graph and consolidated HTML reporting.
+- Cancellation, WebSocket event streaming and richer scan history.
+- Remaining tool adapters: WhatWeb, ffuf, Feroxbuster, Gobuster, Nuclei and Nikto.
