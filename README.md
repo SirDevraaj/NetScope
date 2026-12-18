@@ -1,61 +1,60 @@
 # NetScope
 
-NetScope is a local-first network visibility and diagnostics toolkit. This reconstructed MVP focuses on giving an operator a reliable picture of the current Linux host's network configuration before adding active discovery features.
+NetScope is a local-first visual command centre for authorised security testing. The intended model is UI configuration -> visible CLI preview -> explicit operator confirmation -> supervised tool execution -> structured findings.
 
-## Current capabilities
+## Current milestone
 
-- Local system and host summary.
-- Network interface inventory (addresses, link state, MAC and MTU).
-- Local routing table inspection.
-- Local ARP/neighbor cache inspection.
-- Wi-Fi telemetry: SSID, frequency, RSSI, noise floor, SNR, bitrate and station counters when the driver exposes them.
-- Shannon-Hartley theoretical capacity estimate when channel width and SNR are both available.
-- DNS resolution for a supplied hostname.
-- One explicit TCP connectivity check to a user-selected host and port.
-- Human-readable and JSON output.
-- Unit tests for input validation and connectivity behavior.
+The first web application slice is running:
 
-## Safety and operating model
+- React + TypeScript + Vite dashboard.
+- Rust + Axum + Tokio backend.
+- Read-only local scanner inventory.
+- Backend health endpoint and 10-second dashboard polling.
+- Existing Python Wi-Fi telemetry and tests preserved as legacy/reference code.
 
-The default inventory commands are read-only and inspect local operating-system state. NetScope does not perform subnet sweeps, exploit checks, credential testing, packet injection, or persistent background collection. The TCP check makes exactly one connection to the endpoint explicitly supplied by the operator. Only run checks against systems you own or are authorized to test.
+The current backend does **not** execute scanners yet. Scanner execution, command previews, WebSocket event streaming, target scope enforcement, parsers and history will be added in later milestones.
 
 ## Requirements
 
-- Python 3.10+
-- Linux recommended
-- `iproute2` for rich interface, route, and neighbor details
+- Rust stable toolchain and Cargo.
+- Node.js 22+ and npm.
+- Linux utilities are discovered through PATH.
 
-No third-party Python runtime dependencies are required.
+## Run locally
 
-## Install
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -e .
-```
-
-## Usage
+Terminal 1 — Rust backend:
 
 ```bash
-netscope status
-netscope interfaces
-netscope routes
-netscope neighbors
-netscope wifi
-netscope resolve example.com
-netscope tcp-check 127.0.0.1 22
-netscope --json status
+cd ~/Projects/NetScpe/backend
+cargo run
 ```
 
-Without installing, run `python -m netscope.cli` from the project root.
-
-## Tests
+Terminal 2 — React frontend:
 
 ```bash
-python -m unittest discover -s tests -v
+cd ~/Projects/NetScpe/frontend
+npm install
+npm run dev
 ```
 
-## Project status
+Open http://127.0.0.1:5173
 
-Version 0.1.0 — reconstructed starting point. The original NetScope specification and source repository were not present in the accessible local projects or Replit app list, so this implementation is a clean MVP reconstruction, not a recovered copy.
+Backend endpoints:
+- GET http://127.0.0.1:8787/api/health
+- GET http://127.0.0.1:8787/api/tools
+
+## Build checks
+
+```bash
+cd backend && cargo check
+cd ../frontend && npm run build
+cd .. && .venv/bin/python -m unittest discover -s tests -v
+```
+
+## Security design constraints
+
+- Scanner adapters will use executable paths plus argument vectors, never shell interpolation.
+- Every operation must be explicitly scoped to an authorised target.
+- The UI must show an exact command preview before execution.
+- Long-running processes must be supervised, cancellable and resource-limited.
+- Raw process output and parsed findings remain separate.
