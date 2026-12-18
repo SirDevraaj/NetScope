@@ -101,6 +101,11 @@ struct WhatWebConfig {
 }
 
 #[derive(Deserialize)]
+struct NucleiConfig {
+    target: String,
+}
+
+#[derive(Deserialize)]
 struct ReconRequest {
     url: String,
 }
@@ -463,6 +468,114 @@ fn build_whatweb(config: &WhatWebConfig) -> Result<CommandPreview, String> {
             target,
         ],
     ))
+}
+
+fn build_nuclei(config: &NucleiConfig) -> Result<CommandPreview, String> {
+    let raw = config.target.trim();
+    if raw.is_empty()
+        || raw.len() > 2048
+        || raw.chars().any(char::is_whitespace)
+        || raw.contains('@')
+        || raw.starts_with('-')
+    {
+        return Err("Provide a valid HTTP(S) URL or hostname without credentials.".into());
+    }
+    let target = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    };
+    let (scheme, _) = target
+        .split_once("://")
+        .ok_or("Target must be an HTTP(S) URL.")?;
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return Err("Only HTTP and HTTPS targets are accepted.".into());
+    }
+    normalize_url_host(&target)?;
+
+    // Deliberately small, low-impact allowlist: HTTP security-header/cookie posture only.
+    // Explicit files keep template loading predictable and avoid broad vulnerability sweeps.
+    let templates = [
+        "http-missing-security-headers.yaml",
+        "weak-csp-detect.yaml",
+        "weak-hsts-detect.yaml",
+        "missing-cookie-samesite-strict.yaml",
+        "cookies-without-httponly.yaml",
+        "cookies-without-secure.yaml",
+    ];
+    let mut args = vec![
+        "-u".into(),
+        target,
+        "-severity".into(),
+        "info,low,medium".into(),
+        "-rl".into(),
+        "5".into(),
+        "-c".into(),
+        "2".into(),
+        "-silent".into(),
+        "-duc".into(),
+        "-no-stdin".into(),
+        "-timeout".into(),
+        "5".into(),
+        "-retries".into(),
+        "0".into(),
+    ];
+    for template in templates {
+        args.extend([
+            "-t".into(),
+            format!("/home/dev/nuclei-templates/http/misconfiguration/{template}"),
+        ]);
+    }
+    Ok(make_preview("nuclei", args))
+}
+
+async fn nuclei_preview(
+    Json(request): Json<NucleiConfig>,
+) -> Result<Json<CommandPreview>, (StatusCode, Json<ErrorBody>)> {
+    build_nuclei(&request)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))
+}
+
+async fn execute_nuclei(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ExecuteRequest<NucleiConfig>>,
+) -> Result<Json<ScanRecord>, (StatusCode, Json<ErrorBody>)> {
+    if !request.confirmed {
+        return Err((
+            StatusCode::PRECONDITION_REQUIRED,
+            Json(ErrorBody {
+                error: "Explicit operator confirmation is required.".into(),
+            }),
+        ));
+    }
+    let preview = build_nuclei(&request.config)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
+    let binary = locate("nuclei").ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: "Nuclei is not installed or not available in PATH.".into(),
+            }),
+        )
+    })?;
+    let id = reserve_scan(
+        &state,
+        "nuclei",
+        &request.config.target,
+        &preview,
+        "Nuclei started with HTTP misconfiguration/exposure templates and a bounded request rate.",
+    )
+    .await?;
+    tokio::spawn(run_managed_process(
+        state.clone(),
+        id.clone(),
+        binary,
+        preview,
+        "plain",
+    ));
+    let scans = state.scans.lock().await;
+    Ok(Json(scans.get(&id).expect("scan reserved").clone()))
 }
 
 async fn whatweb_preview(
@@ -1118,6 +1231,8 @@ async fn main() {
         .route("/api/mtr/execute", post(execute_mtr))
         .route("/api/whatweb/preview", post(whatweb_preview))
         .route("/api/whatweb/execute", post(execute_whatweb))
+        .route("/api/nuclei/preview", post(nuclei_preview))
+        .route("/api/nuclei/execute", post(execute_nuclei))
         .route("/api/recon/resolve", post(recon_resolve))
         .route("/api/scans", get(list_scans))
         .with_state(state)
@@ -1305,6 +1420,42 @@ mod tests {
             interval_seconds: 1,
         };
         assert!(build_mtr(&config).is_err());
+    }
+
+    #[test]
+    fn builds_bounded_nuclei_misconfiguration_preview() {
+        let preview = build_nuclei(&NucleiConfig {
+            target: "https://example.com".into(),
+        })
+        .unwrap();
+        assert_eq!(preview.executable, "nuclei");
+        assert!(preview.args.windows(2).any(|pair| pair == ["-rl", "5"]));
+        assert!(
+            preview
+                .args
+                .iter()
+                .any(|arg| arg.ends_with("http-missing-security-headers.yaml"))
+        );
+        assert_eq!(
+            preview
+                .args
+                .iter()
+                .filter(|arg| arg.ends_with(".yaml"))
+                .count(),
+            6
+        );
+        assert!(
+            !preview
+                .args
+                .iter()
+                .any(|arg| arg.contains("/http/exposures"))
+        );
+        assert!(
+            build_nuclei(&NucleiConfig {
+                target: "javascript://example.com".into()
+            })
+            .is_err()
+        );
     }
 
     #[test]

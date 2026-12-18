@@ -217,7 +217,7 @@ export default function App() {
       }
 
       const rust=await runAdapter("rustscan",{target:recon.hostname,batch_size:512,timeout_ms:1200,tries:1},"NETWORK RECON TEAM","TCP port discovery · RustScan");
-      const discovered=rust.discovered_ports??[];
+      const discovered=rust.output.join(" ").match(/-> \[([^\]]*)\]/)?.[1]?.split(",").map(value=>Number(value.trim())).filter(value=>Number.isInteger(value)&&value>0&&value<=65535)??rust.discovered_ports??[];
       if(discovered.length) {
         setGraphNodes(current=>[...current,...discovered.map(port=>({id:"port:"+port,kind:"TCP PORT",label:String(port)}))]);
         setGraphEdges(current=>[...current,...discovered.map(port=>({from:"domain:"+recon.hostname,to:"port:"+port,label:"exposes"}))]);
@@ -230,6 +230,18 @@ export default function App() {
         const serviceNodes=services.map(item=>({id:"service:"+item.port,kind:"SERVICE",label:item.port+"/"+item.service+(item.product?" · "+item.product:"")}));
         setGraphNodes(current=>[...current,...serviceNodes]);
         setGraphEdges(current=>[...current,...services.map(item=>({from:"port:"+item.port,to:"service:"+item.port,label:"identified as"}))]);
+      }
+
+      try {
+        const nuclei=await runAdapter("nuclei",{target:engagementUrl},"VULNERABILITY TEAM","HTTP misconfiguration and exposure checks · Nuclei");
+        const findings=nuclei.output.filter(line=>line.includes("[")&&line.includes("]"));
+        if(findings.length) {
+          const findingNodes=findings.slice(0,60).map((line,index)=>({id:"finding:nuclei:"+index,kind:"NUCLEI FINDING",label:line.slice(0,180)}));
+          setGraphNodes(current=>[...current,...findingNodes]);
+          setGraphEdges(current=>[...current,...findingNodes.map(node=>({from:"domain:"+recon.hostname,to:node.id,label:"observed by Nuclei"}))]);
+        }
+      } catch(e) {
+        addEvent("VULNERABILITY TEAM","Nuclei unavailable or failed",e instanceof Error?e.message:"Nuclei checks failed.","error");
       }
 
       await runAdapter("mtr",{target:recon.hostname,cycles:3,interval_seconds:1},"NETWORK DIAGNOSTICS","Route and latency · MTR");
@@ -316,7 +328,7 @@ export default function App() {
               <div className="config-title"><Globe2 size={16}/> PRIMARY TARGET</div>
               <div className="recon-input-row"><input className="field" value={engagementUrl} onChange={e=>setEngagementUrl(e.target.value)} placeholder="https://target.example"/><button className="primary-button" disabled={engagementRunning||!engagementConfirmed} onClick={()=>void runEngagement()}><Play size={15}/>{engagementRunning?"INVESTIGATION RUNNING":"START INVESTIGATION"}</button></div>
               <div className="engagement-consent"><label className="confirm-check"><input type="checkbox" checked={engagementConfirmed} disabled={engagementRunning} onChange={e=>setEngagementConfirmed(e.target.checked)}/><span>I own this target or have explicit authorisation for the active tests in this engagement.</span></label></div>
-              <div className="engagement-stages"><span>01 · DNS + WHOIS</span><span>02 · WHATWEB</span><span>03 · RUSTSCAN</span><span>04 · NMAP</span><span>05 · MTR</span></div>
+              <div className="engagement-stages"><span>01 · DNS + WHOIS</span><span>02 · WHATWEB</span><span>03 · RUSTSCAN</span><span>04 · NMAP</span><span>05 · NUCLEI</span><span>06 · MTR</span></div>
               <small className="recon-note">Passive lookup runs first. Active stages execute sequentially under this engagement-level authorisation. Each tool uses a fixed, bounded profile; no arbitrary shell commands or automatic exploit actions.</small>
             </div>
             <div className="engagement-layout">
@@ -325,9 +337,35 @@ export default function App() {
                 {engagementEvents.length===0?<div className="empty-preview"><Workflow size={30}/><b>Awaiting engagement</b><span>Submit one target to populate this feed as each team contributes findings.</span></div>:engagementEvents.map((event,index)=><div className="engagement-event" key={event.id}><div className={"event-marker "+event.status}>{event.status==="complete"?<Check size={13}/>:event.status==="error"?<CircleDot size={13}/>:<Activity size={13}/>}</div><div className="event-body"><div className="event-meta">{event.team} <span>STAGE {String(index+1).padStart(2,"0")}</span></div><b>{event.title}</b><pre>{event.detail}</pre></div><span className={"event-status "+event.status}>{event.status}</span></div>)}
               </div>
               <div className="engagement-graph">
-                <div className="config-title"><Network size={16}/> ENTITY RELATIONSHIP GRAPH <span className="preview-mode">{graphNodes.length} ENTITIES</span></div>
-                {graphNodes.length===0?<div className="empty-preview"><Network size={28}/><b>No entities yet</b><span>Discovered domains, addresses, technologies, ports and services appear here.</span></div>:<><div className="graph-root"><div className="graph-node domain-node"><small>DOMAIN</small><b>{graphNodes.find(n=>n.kind==="DOMAIN")?.label}</b></div></div><div className="graph-links">{graphNodes.filter(n=>n.kind!=="DOMAIN").map(node=><div className="graph-entity" key={node.id}><span className="graph-edge-label">{graphEdges.find(edge=>edge.to===node.id)?.label??"associated"}</span><div className={"graph-node "+(node.kind==="IP ADDRESS"?"ip-node":node.kind==="TCP PORT"?"port-node":"service-node")}><small>{node.kind}</small><b>{node.label}</b></div></div>)}</div></>}
-                <div className="graph-legend"><span><i className="legend-domain"/> Domain</span><span><i className="legend-ip"/> Address</span><span><i className="legend-service"/> Port / service / technology</span></div>
+                <div className="config-title"><Network size={16}/> CROSS-TOOL FINDINGS MAP <span className="preview-mode">{graphNodes.length} ENTITIES</span></div>
+                {graphNodes.length===0?<div className="empty-preview"><Network size={28}/><b>No evidence yet</b><span>Each team will populate its own column. Shared entities are connected in the common findings layer below.</span></div>:<div className="relationship-map">
+                  <svg className="relationship-wires" aria-hidden="true">
+                    {graphEdges.map((edge,index)=>{
+                      const source=graphNodes.find(node=>node.id===edge.from);
+                      const targetNode=graphNodes.find(node=>node.id===edge.to);
+                      if(!source||!targetNode)return null;
+                      const sourceTeam=source.kind==="DOMAIN"||source.kind==="IP ADDRESS"?"lookup":source.kind==="TECHNOLOGY"?"web":source.kind==="TCP PORT"?"network":source.kind==="SERVICE"?"service":"vuln";
+                      const targetTeam=targetNode.kind==="IP ADDRESS"?"lookup":targetNode.kind==="TECHNOLOGY"?"web":targetNode.kind==="TCP PORT"?"network":targetNode.kind==="SERVICE"?"service":"vuln";
+                      return <line key={index} className={sourceTeam===targetTeam?"wire-solid":"wire-dotted"} x1={sourceTeam==="lookup"?"50%":sourceTeam==="web"?"30%":sourceTeam==="network"?"50%":sourceTeam==="service"?"70%":"90%"} y1={source.kind==="DOMAIN"?"16%":"34%"} x2={targetTeam==="lookup"?"50%":targetTeam==="web"?"30%":targetTeam==="network"?"50%":targetTeam==="service"?"70%":"90%"} y2="76%"/>;
+                    })}
+                  </svg>
+                  <div className="team-columns">
+                    {([
+                      {key:"lookup",title:"LOOKUP TEAM",tools:"DNS · WHOIS",kinds:["DOMAIN","IP ADDRESS"]},
+                      {key:"web",title:"WEB TEAM",tools:"WHATWEB",kinds:["TECHNOLOGY"]},
+                      {key:"network",title:"NETWORK TEAM",tools:"RUSTSCAN",kinds:["TCP PORT"]},
+                      {key:"service",title:"SERVICE TEAM",tools:"NMAP",kinds:["SERVICE"]},
+                      {key:"vuln",title:"VULN TEAM",tools:"NUCLEI",kinds:["NUCLEI FINDING"]}
+                    ] as const).map(team=>{
+                      const items=graphNodes.filter(node=>(team.kinds as readonly string[]).includes(node.kind));
+                      return <div className="team-column" key={team.key}><div className="team-column-head"><b>{team.title}</b><small>{team.tools}</small><span>{items.length}</span></div><div className="team-column-body">{items.length?items.map(node=><div className={"map-entity "+team.key} key={node.id}><small>{node.kind}</small><b title={node.label}>{node.label}</b></div>):<div className="team-empty">Awaiting evidence</div>}</div></div>;
+                    })}
+                  </div>
+                  <div className="common-findings"><div className="common-findings-head"><span>COMMON FINDINGS / CORRELATED ENTITIES</span><small>DOTTED CONNECTIONS = SHARED EVIDENCE</small></div>
+                    <div className="common-findings-body">{graphEdges.length?graphEdges.map((edge,index)=><div className="common-relation" key={index}><span>{graphNodes.find(node=>node.id===edge.from)?.label??edge.from}</span><i>······</i><b>{edge.label}</b><i>······</i><span>{graphNodes.find(node=>node.id===edge.to)?.label??edge.to}</span></div>):<small>No cross-tool relationships have been established yet.</small>}</div>
+                  </div>
+                </div>}
+                <div className="graph-legend"><span><i className="legend-domain"/> Lookup</span><span><i className="legend-ip"/> Web / Network</span><span><i className="legend-service"/> Services / Findings</span></div>
               </div>
             </div>
           </section>}

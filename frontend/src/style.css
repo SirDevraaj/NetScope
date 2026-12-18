@@ -76,3 +76,39 @@
 .graph-entity{position:relative;padding-top:13px}
 .graph-entity:before{content:"";position:absolute;top:0;left:50%;height:13px;width:1px;background:#4c7754}
 .graph-node{position:relative;z-index:1}
+
+/* Wide cross-tool relationship map: teams form columns, shared evidence sits below. */
+.engagement-page{max-width:none}
+.engagement-graph{grid-column:1/-1;min-width:0;overflow:hidden}
+.engagement-layout{grid-template-columns:minmax(300px,.82fr) minmax(700px,1.8fr)}
+.relationship-map{position:relative;min-height:420px;padding:10px 4px 0;overflow-x:auto}
+.team-columns{position:relative;z-index:2;display:grid;grid-template-columns:repeat(5,minmax(120px,1fr));gap:10px;min-width:700px}
+.team-column{border:1px solid #28392e;border-radius:7px;background:#0b110d;min-width:0;overflow:hidden}
+.team-column-head{min-height:55px;padding:9px 8px;border-bottom:1px solid #2a3a2e;background:#111a14;display:flex;flex-direction:column;gap:4px;position:relative}
+.team-column-head b{font:8px var(--mono);letter-spacing:.8px;color:#c2d6c5}
+.team-column-head small{font:8px var(--mono);color:#718278}
+.team-column-head span{position:absolute;right:8px;top:8px;font:9px var(--mono);color:var(--green)}
+.team-column-body{min-height:180px;padding:9px 7px;display:flex;flex-direction:column;gap:7px}
+.map-entity{position:relative;z-index:3;border:1px solid #38503c;border-radius:5px;padding:8px;background:#142018;display:flex;flex-direction:column;gap:5px;min-width:0;box-shadow:0 5px 18px #0008}
+.map-entity small{font:7px var(--mono);letter-spacing:.7px;color:#8dbb8b}
+.map-entity b{font:9px var(--mono);font-weight:500;color:#dbe9dc;overflow-wrap:anywhere;line-height:1.45}
+.map-entity.lookup{border-color:#527947;background:#182619}
+.map-entity.web{border-color:#426c7b;background:#122129}
+.map-entity.network{border-color:#75623d;background:#211c12}
+.map-entity.service{border-color:#554b7b;background:#191727}
+.map-entity.vuln{border-color:#8a5142;background:#281814}
+.team-empty{padding:24px 4px;text-align:center;font:8px var(--mono);color:#56675b}
+.relationship-wires{position:absolute;z-index:1;inset:0;width:100%;height:70%;pointer-events:none}
+.wire-dotted{stroke:#9bdc8f;stroke-width:1.4;stroke-dasharray:3 6;opacity:.6;vector-effect:non-scaling-stroke}
+.wire-solid{stroke:#577c60;stroke-width:1.2;opacity:.35;vector-effect:non-scaling-stroke}
+.common-findings{position:relative;z-index:2;margin-top:19px;border:1px solid #3c533f;border-radius:7px;background:linear-gradient(90deg,#111b14,#0e1510)}
+.common-findings-head{display:flex;justify-content:space-between;gap:10px;padding:11px 13px;border-bottom:1px solid #2b3c2e;font:8px var(--mono);letter-spacing:.9px;color:#b7d2b5}
+.common-findings-head small{color:#77907c;font-size:7px}
+.common-findings-body{padding:11px 13px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 15px}
+.common-findings-body>small{font:9px var(--mono);color:#738477}
+.common-relation{display:flex;align-items:center;gap:6px;min-width:0;font:8px var(--mono);color:#90a394}
+.common-relation span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:32%}
+.common-relation i{font-style:normal;letter-spacing:1px;color:#94d58b;flex:none}
+.common-relation b{font-weight:400;color:#c5d9c7;white-space:nowrap}
+@media(max-width:1200px){.engagement-layout{grid-template-columns:1fr}.engagement-graph{grid-column:1}.relationship-map{padding-bottom:4px}}
+@media(max-width:760px){.common-findings-body{grid-template-columns:1fr}.common-findings-head{flex-direction:column}.team-columns{min-width:680px}}
