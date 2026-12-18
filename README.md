@@ -1,24 +1,29 @@
 # NetScope
 
-NetScope is a local-first visual command centre for authorised security testing. The intended model is UI configuration -> visible CLI preview -> explicit operator confirmation -> supervised tool execution -> structured findings.
+NetScope is a local-first visual command centre for authorised security testing. Its workflow is UI configuration -> visible CLI preview -> explicit operator confirmation -> supervised tool execution -> structured findings.
 
-## Current milestone
+## Current implementation
 
-The first web application slice is running:
-
-- React + TypeScript + Vite dashboard.
+- React + TypeScript + Vite visual dashboard.
 - Rust + Axum + Tokio backend.
-- Read-only local scanner inventory.
-- Backend health endpoint and 10-second dashboard polling.
-- Existing Python Wi-Fi telemetry and tests preserved as legacy/reference code.
+- Local CLI scanner inventory.
+- Nmap configuration workspace with target, ports, timing and scan profile controls.
+- Rust-generated command preview using an executable path and argument vector.
+- Explicit confirmation required by the backend before execution.
+- Supervised Nmap process with output capture, a two-scan concurrency limit and a 300-second timeout.
+- Scan registry and live terminal view (frontend polls scan status/output).
+- Target and port validation with Rust unit tests.
+- Existing Python Wi-Fi telemetry and its tests preserved as legacy/reference code.
 
-The current backend does **not** execute scanners yet. Scanner execution, command previews, WebSocket event streaming, target scope enforcement, parsers and history will be added in later milestones.
+## Current scanner support
+
+Nmap is the first executable scanner adapter. Other installed tools are shown in inventory but are not yet executable through the UI.
 
 ## Requirements
 
 - Rust stable toolchain and Cargo.
 - Node.js 22+ and npm.
-- Linux utilities are discovered through PATH.
+- Nmap for the first scanner workflow.
 
 ## Run locally
 
@@ -40,21 +45,32 @@ npm run dev
 Open http://127.0.0.1:5173
 
 Backend endpoints:
-- GET http://127.0.0.1:8787/api/health
-- GET http://127.0.0.1:8787/api/tools
+- GET /api/health
+- GET /api/tools
+- POST /api/nmap/preview
+- POST /api/nmap/execute (requires `confirmed: true`)
+- GET /api/scans
 
-## Build checks
+## Validation
 
 ```bash
-cd backend && cargo check
+cd backend && cargo fmt --check && cargo test
 cd ../frontend && npm run build
 cd .. && .venv/bin/python -m unittest discover -s tests -v
 ```
 
 ## Security design constraints
 
-- Scanner adapters will use executable paths plus argument vectors, never shell interpolation.
-- Every operation must be explicitly scoped to an authorised target.
-- The UI must show an exact command preview before execution.
-- Long-running processes must be supervised, cancellable and resource-limited.
-- Raw process output and parsed findings remain separate.
+- Scanner invocation uses a fixed executable path resolved from PATH plus separate arguments. No shell is used.
+- Target and ports are validated server-side.
+- Execution requires explicit operator confirmation.
+- Concurrent scan count and execution timeout are bounded.
+- Only scan targets you own or have explicit permission to test.
+- Raw output and parsed findings will remain separate as parsers are added.
+
+## Planned next
+
+- Cancellation and durable scan history.
+- Parsed Nmap results and host/port visualisation.
+- Adapters for MTR, RustScan, WhatWeb, ffuf, Feroxbuster, Gobuster, Nuclei and Nikto.
+- WebSocket event streaming after the polling workflow is stable.
