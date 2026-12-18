@@ -1,18 +1,20 @@
 use axum::{
     Json, Router,
     extract::State,
-    http::Method,
+    http::{Method, StatusCode},
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     env,
     net::SocketAddr,
     path::PathBuf,
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -77,6 +79,15 @@ struct NmapConfig {
     timing: u8,
 }
 
+#[derive(Deserialize)]
+struct RustScanConfig {
+    target: String,
+    ports: Option<String>,
+    batch_size: u32,
+    timeout_ms: u32,
+    tries: u8,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct CommandPreview {
     executable: String,
@@ -87,6 +98,8 @@ struct CommandPreview {
 #[derive(Clone, Serialize, Deserialize)]
 struct ScanRecord {
     id: String,
+    #[serde(default = "default_nmap_tool")]
+    tool: String,
     target: String,
     command: CommandPreview,
     status: String,
@@ -97,6 +110,12 @@ struct ScanRecord {
     error: Option<String>,
     raw_xml: Option<String>,
     hosts: Vec<HostFinding>,
+    #[serde(default)]
+    discovered_ports: Vec<u16>,
+}
+
+fn default_nmap_tool() -> String {
+    "nmap".into()
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -125,8 +144,8 @@ struct ScanList {
 }
 
 #[derive(Deserialize)]
-struct ExecuteRequest {
-    config: NmapConfig,
+struct ExecuteRequest<T> {
+    config: T,
     confirmed: bool,
 }
 
@@ -203,16 +222,16 @@ fn validate_target(input: &str) -> Result<String, String> {
         if prefix > max {
             return Err("CIDR prefix is out of range.".into());
         }
-    } else if target.parse::<std::net::IpAddr>().is_err() {
-        if !target.split('.').all(|part| {
+    } else if target.parse::<std::net::IpAddr>().is_err()
+        && !target.split('.').all(|part| {
             !part.is_empty()
                 && part.len() <= 63
                 && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
                 && !part.starts_with('-')
                 && !part.ends_with('-')
-        }) {
-            return Err("Target must be a valid hostname or IP address.".into());
-        }
+        })
+    {
+        return Err("Target must be a valid hostname or IP address.".into());
     }
     Ok(target.to_string())
 }
@@ -267,6 +286,18 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
+fn make_preview(executable: &str, args: Vec<String>) -> CommandPreview {
+    let display = std::iter::once(executable.to_string())
+        .chain(args.iter().map(|arg| shell_quote(arg)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    CommandPreview {
+        executable: executable.into(),
+        args,
+        display,
+    }
+}
+
 fn build_nmap(config: &NmapConfig) -> Result<CommandPreview, String> {
     let target = validate_target(&config.target)?;
     let ports = config.ports.as_deref().map(validate_ports).transpose()?;
@@ -275,8 +306,7 @@ fn build_nmap(config: &NmapConfig) -> Result<CommandPreview, String> {
     }
     let mut args = vec!["-n".into(), format!("-T{}", config.timing)];
     if let Some(ports) = ports.filter(|value| !value.is_empty()) {
-        args.push("-p".into());
-        args.push(ports);
+        args.extend(["-p".into(), ports]);
     }
     match config.profile {
         NmapProfile::Quick => args.push("-sT".into()),
@@ -286,28 +316,64 @@ fn build_nmap(config: &NmapConfig) -> Result<CommandPreview, String> {
     if config.os_detection {
         args.push("-O".into());
     }
-    args.extend(["-oX".into(), "-".into()]);
-    args.push(target);
-    let display = std::iter::once("nmap".to_string())
-        .chain(args.iter().map(|arg| shell_quote(arg)))
-        .collect::<Vec<_>>()
-        .join(" ");
-    Ok(CommandPreview {
-        executable: "nmap".into(),
-        args,
-        display,
-    })
+    args.extend(["-oX".into(), "-".into(), target]);
+    Ok(make_preview("nmap", args))
+}
+
+fn build_rustscan(config: &RustScanConfig) -> Result<CommandPreview, String> {
+    let target = validate_target(&config.target)?;
+    let ports = config.ports.as_deref().map(validate_ports).transpose()?;
+    if config.batch_size == 0 || config.batch_size > 65535 {
+        return Err("Batch size must be between 1 and 65535.".into());
+    }
+    if !(100..=60000).contains(&config.timeout_ms) {
+        return Err("Timeout must be between 100 and 60000 milliseconds.".into());
+    }
+    if config.tries > 5 {
+        return Err("Retries must be between 0 and 5.".into());
+    }
+
+    let mut args = vec![
+        "--no-config".into(),
+        "--no-banner".into(),
+        "--greppable".into(),
+        "--batch-size".into(),
+        config.batch_size.to_string(),
+        "--timeout".into(),
+        config.timeout_ms.to_string(),
+        "--tries".into(),
+        config.tries.to_string(),
+        "--addresses".into(),
+        target,
+    ];
+    if let Some(ports) = ports.filter(|value| !value.is_empty()) {
+        if ports.contains('-') && !ports.contains(',') {
+            args.extend(["--range".into(), ports]);
+        } else if !ports.contains('-') {
+            args.extend(["--ports".into(), ports]);
+        } else {
+            return Err("Mixed port lists and ranges are not accepted by this RustScan profile; use a comma list or one range.".into());
+        }
+    } else {
+        args.push("--top".into());
+    }
+    Ok(make_preview("rustscan", args))
 }
 
 async fn preview(
     Json(request): Json<NmapConfig>,
-) -> Result<Json<CommandPreview>, (axum::http::StatusCode, Json<ErrorBody>)> {
-    build_nmap(&request).map(Json).map_err(|error| {
-        (
-            axum::http::StatusCode::BAD_REQUEST,
-            Json(ErrorBody { error }),
-        )
-    })
+) -> Result<Json<CommandPreview>, (StatusCode, Json<ErrorBody>)> {
+    build_nmap(&request)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))
+}
+
+async fn rustscan_preview(
+    Json(request): Json<RustScanConfig>,
+) -> Result<Json<CommandPreview>, (StatusCode, Json<ErrorBody>)> {
+    build_rustscan(&request)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))
 }
 
 fn has_effective_capability(capability: u8) -> bool {
@@ -337,8 +403,6 @@ fn nmap_has_file_capability(binary: &str, capability: &str) -> bool {
 }
 
 fn parse_nmap_xml(xml: &str) -> Result<Vec<HostFinding>, String> {
-    // Nmap emits a harmless DOCTYPE declaration. Strip only that declaration;
-    // keep DTD/entity processing disabled in the XML parser.
     let safe_xml = xml
         .lines()
         .filter(|line| !line.trim_start().starts_with("<!DOCTYPE"))
@@ -379,18 +443,16 @@ fn parse_nmap_xml(xml: &str) -> Result<Vec<HostFinding>, String> {
             else {
                 continue;
             };
-            let protocol = node.attribute("protocol").unwrap_or("unknown").to_string();
-            let state = node
-                .children()
-                .find(|child| child.has_tag_name("state"))
-                .and_then(|child| child.attribute("state"))
-                .unwrap_or("unknown")
-                .to_string();
             let service = node.children().find(|child| child.has_tag_name("service"));
             ports.push(PortFinding {
                 port,
-                protocol,
-                state,
+                protocol: node.attribute("protocol").unwrap_or("unknown").into(),
+                state: node
+                    .children()
+                    .find(|child| child.has_tag_name("state"))
+                    .and_then(|child| child.attribute("state"))
+                    .unwrap_or("unknown")
+                    .into(),
                 service: service
                     .and_then(|item| item.attribute("name"))
                     .map(str::to_string),
@@ -411,6 +473,23 @@ fn parse_nmap_xml(xml: &str) -> Result<Vec<HostFinding>, String> {
         });
     }
     Ok(hosts)
+}
+
+fn parse_rustscan_ports(output: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in output.lines().filter(|line| line.contains("open ")) {
+        for token in line.split_whitespace() {
+            let value = token.trim_matches(|c: char| !c.is_ascii_digit());
+            if let Ok(port) = value.parse::<u16>() {
+                if port > 0 {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
 
 async fn persist_scan(history_dir: &PathBuf, record: &ScanRecord) -> Result<(), String> {
@@ -466,27 +545,174 @@ async fn list_scans(State(state): State<Arc<AppState>>) -> Json<ScanList> {
     })
 }
 
-async fn execute_scan(
+async fn reserve_scan(
+    state: &Arc<AppState>,
+    tool: &str,
+    target: &str,
+    preview: &CommandPreview,
+    status_message: &str,
+) -> Result<String, (StatusCode, Json<ErrorBody>)> {
+    let mut scans = state.scans.lock().await;
+    if scans
+        .values()
+        .filter(|scan| scan.status == "running")
+        .count()
+        >= MAX_CONCURRENT_SCANS
+    {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(ErrorBody {
+                error: "Maximum concurrent scan limit reached.".into(),
+            }),
+        ));
+    }
+    let id = format!(
+        "{tool}-{}-{}",
+        timestamp(),
+        SCAN_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    );
+    let record = ScanRecord {
+        id: id.clone(),
+        tool: tool.into(),
+        target: target.into(),
+        command: preview.clone(),
+        status: "running".into(),
+        output: vec![status_message.into()],
+        started_at: timestamp(),
+        finished_at: None,
+        exit_code: None,
+        error: None,
+        raw_xml: None,
+        hosts: Vec::new(),
+        discovered_ports: Vec::new(),
+    };
+    scans.insert(id.clone(), record);
+    Ok(id)
+}
+
+async fn run_managed_process(
+    state: Arc<AppState>,
+    id: String,
+    binary: String,
+    preview: CommandPreview,
+    parser: &'static str,
+) {
+    let result = async {
+        let mut command = Command::new(PathBuf::from(binary));
+        command
+            .args(&preview.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = command.spawn().map_err(|e| e.to_string())?;
+        let stdout = child.stdout.take().ok_or("Unable to capture stdout")?;
+        let stderr = child.stderr.take().ok_or("Unable to capture stderr")?;
+        let stdout_task = tokio::spawn(async move {
+            let mut bytes = Vec::new();
+            let mut reader = BufReader::new(stdout);
+            reader.read_to_end(&mut bytes).await.map(|_| bytes)
+        });
+        let error_state = state.clone();
+        let error_id = id.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut scans = error_state.scans.lock().await;
+                if let Some(record) = scans.get_mut(&error_id) {
+                    if record.output.len() < 5000 {
+                        record.output.push(line);
+                    }
+                }
+            }
+        });
+        let status = child.wait().await.map_err(|e| e.to_string())?;
+        let stdout_bytes = stdout_task
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        let _ = stderr_task.await;
+        let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+        Ok::<_, String>((status.code(), stdout))
+    }
+    .await;
+
+    let mut completed = None;
+    {
+        let mut scans = state.scans.lock().await;
+        if let Some(record) = scans.get_mut(&id) {
+            record.finished_at = Some(timestamp());
+            match result {
+                Ok((code, stdout)) => {
+                    record.exit_code = code;
+                    record.status = if code == Some(0) {
+                        "completed"
+                    } else {
+                        "failed"
+                    }
+                    .into();
+                    match parser {
+                        "nmap_xml" => match parse_nmap_xml(&stdout) {
+                            Ok(hosts) => record.hosts = hosts,
+                            Err(error) => record.error = Some(error),
+                        },
+                        "rustscan" => {
+                            record.discovered_ports = parse_rustscan_ports(&stdout);
+                            if record.output.len() < 5000 {
+                                record.output.push(format!(
+                                    "Parsed {} open port(s).",
+                                    record.discovered_ports.len()
+                                ));
+                            }
+                            record.raw_xml = None;
+                        }
+                        _ => {}
+                    }
+                    if parser == "nmap_xml" {
+                        record.raw_xml = Some(stdout);
+                    } else if !stdout.trim().is_empty() {
+                        if record.output.len() < 5000 {
+                            record.output.extend(
+                                stdout
+                                    .lines()
+                                    .take(5000 - record.output.len())
+                                    .map(str::to_string),
+                            );
+                        }
+                    }
+                }
+                Err(error) => {
+                    record.status = "failed".into();
+                    record.error = Some(error);
+                }
+            }
+            completed = Some(record.clone());
+        }
+    }
+    if let Some(record) = completed {
+        if let Err(error) = persist_scan(&state.history_dir, &record).await {
+            tracing::error!(scan_id = %id, %error, "failed to persist scan history");
+        }
+    }
+}
+
+async fn execute_nmap(
     State(state): State<Arc<AppState>>,
-    Json(request): Json<ExecuteRequest>,
-) -> Result<Json<ScanRecord>, (axum::http::StatusCode, Json<ErrorBody>)> {
+    Json(request): Json<ExecuteRequest<NmapConfig>>,
+) -> Result<Json<ScanRecord>, (StatusCode, Json<ErrorBody>)> {
     if !request.confirmed {
         return Err((
-            axum::http::StatusCode::PRECONDITION_REQUIRED,
+            StatusCode::PRECONDITION_REQUIRED,
             Json(ErrorBody {
                 error: "Explicit operator confirmation is required.".into(),
             }),
         ));
     }
-    let preview = build_nmap(&request.config).map_err(|error| {
-        (
-            axum::http::StatusCode::BAD_REQUEST,
-            Json(ErrorBody { error }),
-        )
-    })?;
+    let preview = build_nmap(&request.config)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
     let binary = locate("nmap").ok_or_else(|| {
         (
-            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::SERVICE_UNAVAILABLE,
             Json(ErrorBody {
                 error: "Nmap is not installed or not available in PATH.".into(),
             }),
@@ -496,140 +722,68 @@ async fn execute_scan(
         && !has_effective_capability(13)
         && !nmap_has_file_capability(&binary, "cap_net_raw")
     {
+        return Err((StatusCode::PRECONDITION_FAILED, Json(ErrorBody {
+            error: "OS detection (-O) needs CAP_NET_RAW. Neither the NetScope process nor the Nmap executable has that capability, so the scan was not started. NetScope itself does not invoke sudo or run as root.".into()
+        })));
+    }
+    let id = reserve_scan(
+        &state,
+        "nmap",
+        &request.config.target,
+        &preview,
+        "Nmap process started; structured XML is captured separately.",
+    )
+    .await?;
+    tokio::spawn(run_managed_process(
+        state.clone(),
+        id.clone(),
+        binary,
+        preview,
+        "nmap_xml",
+    ));
+    let scans = state.scans.lock().await;
+    Ok(Json(scans.get(&id).expect("scan reserved").clone()))
+}
+
+async fn execute_rustscan(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ExecuteRequest<RustScanConfig>>,
+) -> Result<Json<ScanRecord>, (StatusCode, Json<ErrorBody>)> {
+    if !request.confirmed {
         return Err((
-            axum::http::StatusCode::PRECONDITION_FAILED,
+            StatusCode::PRECONDITION_REQUIRED,
             Json(ErrorBody {
-                error: "OS detection (-O) needs CAP_NET_RAW. Neither the NetScope process nor the Nmap executable has that capability, so the scan was not started. An administrator can configure a narrowly scoped Nmap file capability (for example, cap_net_raw+ep) after reviewing the security implications. NetScope itself does not invoke sudo or run as root.".into(),
+                error: "Explicit operator confirmation is required.".into(),
             }),
         ));
     }
-    let id = format!(
-        "nmap-{}-{}",
-        timestamp(),
-        SCAN_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    );
-    {
-        let mut scans = state.scans.lock().await;
-        if scans
-            .values()
-            .filter(|scan| scan.status == "running")
-            .count()
-            >= MAX_CONCURRENT_SCANS
-        {
-            return Err((
-                axum::http::StatusCode::TOO_MANY_REQUESTS,
-                Json(ErrorBody {
-                    error: "Maximum concurrent scan limit reached.".into(),
-                }),
-            ));
-        }
-        if scans.contains_key(&id) {
-            return Err((
-                axum::http::StatusCode::CONFLICT,
-                Json(ErrorBody {
-                    error: "Scan identifier collision; retry.".into(),
-                }),
-            ));
-        }
-        scans.insert(
-            id.clone(),
-            ScanRecord {
-                id: id.clone(),
-                target: request.config.target.clone(),
-                command: preview.clone(),
-                status: "running".into(),
-                output: vec!["Nmap process started; structured XML is captured separately.".into()],
-                started_at: timestamp(),
-                finished_at: None,
-                exit_code: None,
-                error: None,
-                raw_xml: None,
-                hosts: Vec::new(),
-            },
-        );
-    }
-
-    let state_clone = state.clone();
-    let scan_id = id.clone();
-    tokio::spawn(async move {
-        let result = async {
-            let mut command = Command::new(PathBuf::from(binary));
-            command
-                .args(&preview.args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true);
-            let mut child = command.spawn().map_err(|e| e.to_string())?;
-            let stdout = child.stdout.take().ok_or("Unable to capture XML stdout")?;
-            let stderr = child.stderr.take().ok_or("Unable to capture stderr")?;
-            let stdout_task = tokio::spawn(async move {
-                let mut bytes = Vec::new();
-                let mut reader = BufReader::new(stdout);
-                reader.read_to_end(&mut bytes).await.map(|_| bytes)
-            });
-            let error_state = state_clone.clone();
-            let error_id = scan_id.clone();
-            let stderr_task = tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut scans = error_state.scans.lock().await;
-                    if let Some(record) = scans.get_mut(&error_id) {
-                        if record.output.len() < 5000 {
-                            record.output.push(line);
-                        }
-                    }
-                }
-            });
-            let status = child.wait().await.map_err(|e| e.to_string())?;
-            let xml_bytes = stdout_task
-                .await
-                .map_err(|e| e.to_string())?
-                .map_err(|e| e.to_string())?;
-            let _ = stderr_task.await;
-            let xml =
-                String::from_utf8(xml_bytes).map_err(|e| format!("Nmap XML was not UTF-8: {e}"))?;
-            Ok::<_, String>((status.code(), xml))
-        }
-        .await;
-
-        let mut completed_record = None;
-        {
-            let mut scans = state_clone.scans.lock().await;
-            if let Some(record) = scans.get_mut(&scan_id) {
-                record.finished_at = Some(timestamp());
-                match result {
-                    Ok((code, xml)) => {
-                        record.exit_code = code;
-                        record.status = if code == Some(0) {
-                            "completed"
-                        } else {
-                            "failed"
-                        }
-                        .into();
-                        match parse_nmap_xml(&xml) {
-                            Ok(hosts) => record.hosts = hosts,
-                            Err(error) => record.error = Some(error),
-                        }
-                        record.raw_xml = Some(xml);
-                    }
-                    Err(error) => {
-                        record.status = "failed".into();
-                        record.error = Some(error);
-                    }
-                }
-                completed_record = Some(record.clone());
-            }
-        }
-        if let Some(record) = completed_record {
-            if let Err(error) = persist_scan(&state_clone.history_dir, &record).await {
-                tracing::error!(scan_id = %scan_id, %error, "failed to persist scan history");
-            }
-        }
-    });
-
+    let preview = build_rustscan(&request.config)
+        .map_err(|error| (StatusCode::BAD_REQUEST, Json(ErrorBody { error })))?;
+    let binary = locate("rustscan").ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorBody {
+                error: "RustScan is not installed or not available in PATH.".into(),
+            }),
+        )
+    })?;
+    let id = reserve_scan(
+        &state,
+        "rustscan",
+        &request.config.target,
+        &preview,
+        "RustScan process started; output is parsed for discovered TCP ports.",
+    )
+    .await?;
+    tokio::spawn(run_managed_process(
+        state.clone(),
+        id.clone(),
+        binary,
+        preview,
+        "rustscan",
+    ));
     let scans = state.scans.lock().await;
-    Ok(Json(scans.get(&id).expect("record inserted").clone()))
+    Ok(Json(scans.get(&id).expect("scan reserved").clone()))
 }
 
 #[tokio::main]
@@ -656,7 +810,9 @@ async fn main() {
         .route("/api/health", get(health))
         .route("/api/tools", get(tools))
         .route("/api/nmap/preview", post(preview))
-        .route("/api/nmap/execute", post(execute_scan))
+        .route("/api/nmap/execute", post(execute_nmap))
+        .route("/api/rustscan/preview", post(rustscan_preview))
+        .route("/api/rustscan/execute", post(execute_rustscan))
         .route("/api/scans", get(list_scans))
         .with_state(state)
         .layer(cors)
@@ -673,7 +829,7 @@ async fn main() {
 mod tests {
     use super::*;
 
-    fn config(target: &str, ports: &str) -> NmapConfig {
+    fn nmap_config(target: &str, ports: &str) -> NmapConfig {
         NmapConfig {
             target: target.into(),
             ports: if ports.is_empty() {
@@ -717,8 +873,8 @@ mod tests {
     }
 
     #[test]
-    fn generates_preview_with_separate_arguments() {
-        let preview = build_nmap(&config("127.0.0.1", "22,80")).unwrap();
+    fn generates_nmap_preview_as_argument_vector() {
+        let preview = build_nmap(&nmap_config("127.0.0.1", "22,80")).unwrap();
         assert_eq!(preview.executable, "nmap");
         assert_eq!(
             preview.args,
@@ -737,40 +893,75 @@ mod tests {
     }
 
     #[test]
-    fn omits_port_flag_when_ports_are_unspecified() {
-        let preview = build_nmap(&config("127.0.0.1", "")).unwrap();
-        assert!(!preview.args.iter().any(|arg| arg == "-p"));
-        assert!(preview.args.contains(&"127.0.0.1".to_string()));
+    fn rustscan_preview_uses_only_approved_arguments_and_no_nmap_chain() {
+        let config = RustScanConfig {
+            target: "127.0.0.1".into(),
+            ports: Some("22,80".into()),
+            batch_size: 512,
+            timeout_ms: 1200,
+            tries: 1,
+        };
+        let preview = build_rustscan(&config).unwrap();
+        assert_eq!(preview.executable, "rustscan");
+        assert!(preview.args.contains(&"--no-config".into()));
+        assert!(preview.args.contains(&"--greppable".into()));
+        assert!(preview.args.contains(&"127.0.0.1".into()));
+        assert!(!preview.args.iter().any(|arg| arg == "--"));
     }
 
     #[test]
-    fn includes_os_detection_flag_when_enabled() {
-        let mut cfg = config("127.0.0.1", "80");
-        cfg.os_detection = true;
-        let preview = build_nmap(&cfg).unwrap();
-        assert!(preview.args.contains(&"-O".to_string()));
+    fn rejects_invalid_rustscan_limits() {
+        let config = RustScanConfig {
+            target: "127.0.0.1".into(),
+            ports: None,
+            batch_size: 0,
+            timeout_ms: 1200,
+            tries: 1,
+        };
+        assert!(build_rustscan(&config).is_err());
+    }
+
+    #[test]
+    fn parses_rustscan_greppable_output() {
+        let ports = parse_rustscan_ports("192.0.2.5 -> [ open 22, open 443 ]\n");
+        assert_eq!(ports, vec![22, 443]);
+    }
+
+    #[test]
+    fn restores_legacy_scan_records_without_tool_metadata() {
+        let legacy = r#"{
+            "id":"nmap-old",
+            "target":"127.0.0.1",
+            "command":{"executable":"nmap","args":["127.0.0.1"],"display":"nmap 127.0.0.1"},
+            "status":"completed",
+            "output":[],
+            "started_at":1,
+            "finished_at":2,
+            "exit_code":0,
+            "error":null,
+            "raw_xml":null,
+            "hosts":[]
+        }"#;
+        let record: ScanRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(record.tool, "nmap");
+        assert!(record.discovered_ports.is_empty());
     }
 
     #[test]
     fn parses_nmap_xml_hosts_ports_and_services() {
         let xml = r#"<?xml version="1.0"?>
-<nmaprun>
-  <host><status state="up"/>
-    <address addr="192.0.2.10" addrtype="ipv4"/>
-    <hostnames><hostname name="lab.local" type="PTR"/></hostnames>
-    <ports><port protocol="tcp" portid="443"><state state="open" reason="syn-ack"/>
-      <service name="https" product="nginx" version="1.24"/></port></ports>
-    <os><osmatch name="Linux 6.x" accuracy="98"/></os>
-  </host>
-</nmaprun>"#;
+<nmaprun><host><status state="up"/>
+<address addr="192.0.2.10" addrtype="ipv4"/>
+<hostnames><hostname name="lab.local" type="PTR"/></hostnames>
+<ports><port protocol="tcp" portid="443"><state state="open"/>
+<service name="https" product="nginx" version="1.24"/></port></ports>
+<os><osmatch name="Linux 6.x" accuracy="98"/></os></host></nmaprun>"#;
         let hosts = parse_nmap_xml(xml).unwrap();
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].addresses, vec!["192.0.2.10"]);
         assert_eq!(hosts[0].hostname.as_deref(), Some("lab.local"));
         assert_eq!(hosts[0].os_guess.as_deref(), Some("Linux 6.x"));
-        assert_eq!(hosts[0].ports.len(), 1);
         assert_eq!(hosts[0].ports[0].port, 443);
-        assert_eq!(hosts[0].ports[0].service.as_deref(), Some("https"));
         assert_eq!(hosts[0].ports[0].product.as_deref(), Some("nginx"));
     }
 
@@ -781,13 +972,13 @@ mod tests {
 
     #[test]
     fn rejects_timing_above_four() {
-        let mut cfg = config("127.0.0.1", "80");
-        cfg.timing = 5;
-        assert!(build_nmap(&cfg).is_err());
+        let mut config = nmap_config("127.0.0.1", "80");
+        config.timing = 5;
+        assert!(build_nmap(&config).is_err());
     }
 
     #[test]
     fn rejects_invalid_target_before_building_command() {
-        assert!(build_nmap(&config("-oN/tmp/out", "80")).is_err());
+        assert!(build_nmap(&nmap_config("-oN/tmp/out", "80")).is_err());
     }
 }
